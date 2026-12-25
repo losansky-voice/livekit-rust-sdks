@@ -16,16 +16,27 @@
 
 #include "livekit/video_decoder_factory.h"
 
+#include <algorithm>
+#include <utility>
+
 #include <modules/video_coding/codecs/av1/av1_svc_config.h>
 #include "api/environment/environment.h"
 #include "api/video_codecs/av1_profile.h"
 #include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder_software_fallback_wrapper.h"
+#include "livekit/external_video_decoder.h"
 #include "livekit/objc_video_factory.h"
 #include "media/base/media_constants.h"
 #include "modules/video_coding/codecs/h264/include/h264.h"
 #include "modules/video_coding/codecs/vp8/include/vp8.h"
 #include "modules/video_coding/codecs/vp9/include/vp9.h"
 #include "rtc_base/logging.h"
+#include "webrtc-sys/src/external_video_decoder.rs.h"
+
+#ifdef LIVEKIT_TEST
+#include "api/environment/environment_factory.h"
+#include "api/video/encoded_image.h"
+#endif
 
 #if defined(RTC_DAV1D_IN_INTERNAL_DECODER_FACTORY)
 #include "modules/video_coding/codecs/av1/dav1d_decoder.h"  // nogncheck
@@ -66,6 +77,27 @@ bool IsInternalH264DecoderAvailable() {
     return false;
   }
   return true;
+}
+
+bool IsH264(const webrtc::SdpVideoFormat& format) {
+  return absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName);
+}
+
+// Offered when only the application can decode H.264. Not taken from
+// webrtc::SupportedH264DecoderCodecs(), which is empty in builds without the
+// internal decoder.
+std::vector<webrtc::SdpVideoFormat> ExternalH264Formats() {
+  std::vector<webrtc::SdpVideoFormat> formats;
+  for (webrtc::H264Profile profile :
+       {webrtc::H264Profile::kProfileHigh, webrtc::H264Profile::kProfileMain,
+        webrtc::H264Profile::kProfileBaseline,
+        webrtc::H264Profile::kProfileConstrainedBaseline}) {
+    for (const char* packetization_mode : {"1", "0"}) {
+      formats.push_back(webrtc::CreateH264Format(
+          profile, webrtc::H264Level::kLevel3_1, packetization_mode));
+    }
+  }
+  return formats;
 }
 }  // namespace
 
@@ -111,6 +143,12 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
       formats.push_back(h264_format);
     }
   }
+  if (has_external_h264_decoder_factory() &&
+      std::none_of(formats.begin(), formats.end(), IsH264)) {
+    for (const webrtc::SdpVideoFormat& h264_format : ExternalH264Formats()) {
+      formats.push_back(h264_format);
+    }
+  }
 
   formats.push_back(webrtc::SdpVideoFormat(
       webrtc::SdpVideoFormat::AV1Profile0(),
@@ -136,6 +174,22 @@ VideoDecoderFactory::CodecSupport VideoDecoderFactory::QueryCodecSupport(
 
 std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
+  std::unique_ptr<webrtc::VideoDecoder> external =
+      IsH264(format) ? CreateExternalH264Decoder() : nullptr;
+  std::unique_ptr<webrtc::VideoDecoder> builtin = CreateBuiltin(env, format);
+  if (!external) {
+    return builtin;
+  }
+  if (!builtin) {
+    return external;
+  }
+  return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
+      env, std::move(builtin), std::move(external));
+}
+
+std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::CreateBuiltin(
+    const webrtc::Environment& env,
+    const webrtc::SdpVideoFormat& format) const {
   for (const auto& factory : factories_) {
     for (const auto& supported_format : factory->GetSupportedFormats()) {
       if (supported_format.IsSameCodec(format))
@@ -183,5 +237,45 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
   RTC_LOG(LS_ERROR) << "No VideoDecoder found for " << format.name;
   return nullptr;
 }
+
+#ifdef LIVEKIT_TEST
+size_t h264_formats_without_builtin_for_test() {
+  VideoDecoderFactory factory{VideoDecoderFactory::WithoutBuiltinH264()};
+  auto formats = factory.GetSupportedFormats();
+  return std::count_if(formats.begin(), formats.end(), IsH264);
+}
+
+rust::Vec<int32_t> decode_h264_without_builtin_for_test() {
+  class IgnoringCallback final : public webrtc::DecodedImageCallback {
+    int32_t Decoded(webrtc::VideoFrame& /* frame */) override { return 0; }
+  };
+
+  rust::Vec<int32_t> results;
+  VideoDecoderFactory factory{VideoDecoderFactory::WithoutBuiltinH264()};
+  auto decoder = factory.Create(webrtc::CreateEnvironment(),
+                                ExternalH264Formats().front());
+  if (!decoder) {
+    return results;
+  }
+
+  const uint8_t payload[] = {0, 0, 0, 1, 0x65, 0x88};
+  webrtc::EncodedImage image;
+  image.SetEncodedData(
+      webrtc::EncodedImageBuffer::Create(payload, sizeof(payload)));
+  image._frameType = webrtc::VideoFrameType::kVideoFrameKey;
+
+  IgnoringCallback callback;
+  webrtc::VideoDecoder::Settings settings;
+  settings.set_codec_type(webrtc::kVideoCodecH264);
+  decoder->Configure(settings);
+  decoder->RegisterDecodeCompleteCallback(&callback);
+  results.push_back(decoder->Decode(image, /*render_time_ms=*/0));
+  results.push_back(decoder->Decode(image, /*render_time_ms=*/0));
+  decoder->Release();
+  decoder->Configure(settings);
+  results.push_back(decoder->Decode(image, /*render_time_ms=*/0));
+  return results;
+}
+#endif
 
 }  // namespace livekit_ffi

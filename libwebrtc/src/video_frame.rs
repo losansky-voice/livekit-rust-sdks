@@ -565,7 +565,7 @@ impl NV12Buffer {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native {
-    use std::fmt::Debug;
+    use std::{any::Any, fmt::Debug, sync::Arc};
 
     use super::{vf_imp, I420Buffer, VideoBuffer, VideoBufferType, VideoFormatType};
     #[cfg(target_os = "linux")]
@@ -638,6 +638,14 @@ pub mod native {
         #[cfg(target_os = "linux")]
         pub fn get_dmabuf_fd(&self) -> Option<DmaBufFileDescriptor> {
             self.handle.get_dmabuf_fd()
+        }
+
+        /// Returns what an external decoder attached to this frame, or `None` if the frame does
+        /// not come from one.
+        ///
+        /// See [`external_decoder`](crate::external_decoder).
+        pub fn external_payload(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+            self.handle.external_payload()
         }
     }
 

@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::slice;
+use std::{any::Any, slice, sync::Arc};
 
 use cxx::UniquePtr;
-use webrtc_sys::{video_frame as vf_sys, video_frame_buffer as vfb_sys};
+use webrtc_sys::{external_video_decoder, video_frame as vf_sys, video_frame_buffer as vfb_sys};
 
 use super::yuv_helper;
 use crate::video_frame::{self as vf, VideoFormatType, VideoRotation};
@@ -188,6 +188,10 @@ impl NativeBuffer {
     pub fn get_dmabuf_fd(&self) -> Option<vf::native::DmaBufFileDescriptor> {
         let fd = vfb_sys::ffi::native_buffer_to_dmabuf_fd(&self.sys_handle);
         (fd >= 0).then_some(fd)
+    }
+
+    pub fn external_payload(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        external_video_decoder::external_payload(&self.sys_handle)
     }
 
     pub fn sys_handle(&self) -> &vfb_sys::ffi::VideoFrameBuffer {
