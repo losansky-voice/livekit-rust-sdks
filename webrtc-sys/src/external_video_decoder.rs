@@ -177,22 +177,37 @@ fn h264_factory() -> Option<Arc<ExternalDecoderFactory>> {
 }
 
 fn has_external_h264_decoder_factory() -> bool {
-    h264_factory().is_some()
+    // Without a clone, whose drop could be the last one and run application code.
+    H264_FACTORY.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
 
 fn new_external_h264_decoder() -> Box<ExternalDecoder> {
-    let decoder =
-        h264_factory().and_then(|factory| guard("H.264 decoder factory", || factory()).flatten());
-    Box::new(ExternalDecoder(decoder))
+    Box::new(ExternalDecoder(h264_factory().and_then(ask)))
+}
+
+fn ask(factory: Arc<ExternalDecoderFactory>) -> Option<Box<dyn ExternalVideoDecoder>> {
+    guard("H.264 decoder factory", || {
+        let decoder = factory();
+        // The last reference if the factory was replaced meanwhile.
+        drop(factory);
+        decoder
+    })
+    .flatten()
 }
 
 /// Runs application code. A panic must not unwind into WebRTC and is reported as `None`.
+///
+/// Dropping a value of the application is application code too, so it has to happen in `call`.
 fn guard<T>(what: &str, call: impl FnOnce() -> T) -> Option<T> {
-    let result = catch_unwind(AssertUnwindSafe(call));
-    if result.is_err() {
-        log::error!("external {what} panicked");
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(value) => Some(value),
+        Err(panic) => {
+            log::error!("external {what} panicked");
+            // Dropping the panic value could panic again.
+            std::mem::forget(panic);
+            None
+        }
     }
-    result.ok()
 }
 
 /// What an [`ExternalFrame`] carries through WebRTC; empty if there is no frame.
@@ -200,7 +215,7 @@ pub(crate) struct ExternalPayload(Option<Arc<dyn Any + Send + Sync>>);
 
 impl Drop for ExternalPayload {
     fn drop(&mut self) {
-        guard("frame payload", || self.0.take());
+        guard("frame payload", || drop(self.0.take()));
     }
 }
 
@@ -233,7 +248,7 @@ impl ExternalDecoder {
     }
 
     fn release(&mut self) {
-        guard("H.264 decoder", || self.0.take());
+        guard("H.264 decoder", || drop(self.0.take()));
     }
 }
 
@@ -246,25 +261,26 @@ impl Drop for ExternalDecoder {
 impl From<Result<Option<ExternalFrame>, ExternalDecodeError>> for ffi::ExternalDecodeOutput {
     fn from(result: Result<Option<ExternalFrame>, ExternalDecodeError>) -> Self {
         let status = match result {
-            Ok(Some(frame)) => match (positive(frame.width), positive(frame.height)) {
-                (Some(width), Some(height)) => {
+            Ok(Some(frame)) => {
+                // Wrapped first, so that a rejected frame drops its payload safely too.
+                let payload = Box::new(ExternalPayload(Some(frame.payload)));
+                if let (Some(width), Some(height)) = (positive(frame.width), positive(frame.height))
+                {
                     return Self {
                         status: ffi::ExternalDecodeStatus::Frame,
                         rtp_timestamp: frame.rtp_timestamp,
                         width,
                         height,
-                        payload: Box::new(ExternalPayload(Some(frame.payload))),
+                        payload,
                     };
                 }
-                _ => {
-                    log::error!(
-                        "external H.264 decoder returned a frame of {}x{} pixels",
-                        frame.width,
-                        frame.height
-                    );
-                    ffi::ExternalDecodeStatus::Fallback
-                }
-            },
+                log::error!(
+                    "external H.264 decoder returned a frame of {}x{} pixels",
+                    frame.width,
+                    frame.height
+                );
+                ffi::ExternalDecodeStatus::Fallback
+            }
             Ok(None) => ffi::ExternalDecodeStatus::Pending,
             Err(ExternalDecodeError::NeedsKeyframe) => ffi::ExternalDecodeStatus::NeedsKeyframe,
             Err(ExternalDecodeError::Fallback) => ffi::ExternalDecodeStatus::Fallback,
@@ -333,5 +349,87 @@ mod tests {
         // The decoder is gone after giving up, until WebRTC configures it anew.
         assert_eq!(decoded.load(Ordering::SeqCst), 2);
         assert_eq!(created.load(Ordering::SeqCst), 2);
+    }
+
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("intentional test panic");
+        }
+    }
+
+    /// Returns `frame` once and owns a value that panics when the decoder is dropped.
+    struct Decoder {
+        frame: Option<ExternalFrame>,
+        _on_drop: Option<PanicsOnDrop>,
+    }
+
+    impl ExternalVideoDecoder for Decoder {
+        fn decode(
+            &mut self,
+            _unit: ExternalUnit<'_>,
+        ) -> Result<Option<ExternalFrame>, ExternalDecodeError> {
+            Ok(self.frame.take())
+        }
+    }
+
+    fn panics(call: impl FnOnce()) -> bool {
+        catch_unwind(AssertUnwindSafe(call)).is_err()
+    }
+
+    #[test]
+    fn payload_that_panics_on_drop_is_contained() {
+        let payload = ExternalPayload(Some(Arc::new(PanicsOnDrop)));
+        assert!(!panics(|| drop(payload)));
+    }
+
+    #[test]
+    fn decoder_that_panics_on_drop_is_contained() {
+        let decoder = || {
+            let decoder = Decoder { frame: None, _on_drop: Some(PanicsOnDrop) };
+            ExternalDecoder(Some(Box::new(decoder)))
+        };
+        let dropped = decoder();
+        assert!(!panics(|| drop(dropped)));
+
+        let mut released = decoder();
+        assert!(!panics(|| released.release()));
+        assert!(!released.is_active());
+    }
+
+    #[test]
+    fn rejected_frame_that_panics_on_drop_is_contained() {
+        let frame = ExternalFrame {
+            rtp_timestamp: 0,
+            width: 0,
+            height: 2,
+            payload: Arc::new(PanicsOnDrop),
+        };
+        let mut decoder =
+            ExternalDecoder(Some(Box::new(Decoder { frame: Some(frame), _on_drop: None })));
+        let input = ffi::ExternalDecodeInput {
+            payload: &[],
+            keyframe: true,
+            rtp_timestamp: 0,
+            width: 2,
+            height: 2,
+        };
+        let mut status = None;
+        assert!(!panics(|| status = Some(decoder.decode(input).status)));
+        assert_eq!(status, Some(ffi::ExternalDecodeStatus::Fallback));
+    }
+
+    /// The factory can be replaced while it runs; the call then holds its last reference.
+    #[test]
+    fn replaced_factory_that_panics_on_drop_is_contained() {
+        let on_drop = PanicsOnDrop;
+        let factory: ExternalDecoderFactory = Box::new(move || {
+            let _owned_by_the_factory = &on_drop;
+            None
+        });
+        let mut active = None;
+        assert!(!panics(|| active = Some(ask(Arc::new(factory)).is_some())));
+        assert_eq!(active, Some(false));
     }
 }
