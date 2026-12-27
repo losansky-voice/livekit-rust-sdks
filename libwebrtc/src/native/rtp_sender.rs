@@ -123,6 +123,15 @@ pub fn video_encoder_backend_list() -> Vec<VideoEncoderBackend> {
 mod tests {
     use super::{sys_webrtc, VideoEncoderBackend};
 
+    #[cfg(feature = "without-gpu-encoders")]
+    #[test]
+    fn gpu_encoders_are_left_out() {
+        let backends = super::video_encoder_backend_list();
+        assert!(backends.contains(&VideoEncoderBackend::Software));
+        assert!(!backends.contains(&VideoEncoderBackend::Nvenc), "{backends:?}");
+        assert!(!backends.contains(&VideoEncoderBackend::Vaapi), "{backends:?}");
+    }
+
     #[test]
     fn video_encoder_backend_maps_to_native_enum() {
         let cases = [

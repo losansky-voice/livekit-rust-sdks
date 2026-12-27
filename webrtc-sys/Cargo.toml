@@ -10,6 +10,12 @@ repository.workspace = true
 [features]
 default = []
 
+# Leaves out LiveKit's own NVENC and VAAPI encoders, for applications that bring
+# their own encoder and publish with `VideoEncoderBackend::PreEncoded`. A sender
+# starts on the first encoder that fits its codec and moves to the requested
+# backend a moment later, so with this feature `Software` never touches a driver.
+without-gpu-encoders = []
+
 # How CI checks this crate's features, read by
 # `.github/workflows/feature-combinations-curated.yml` via `cargo metadata`.
 [package.metadata.feature-combinations]

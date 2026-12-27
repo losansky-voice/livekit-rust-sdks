@@ -22,6 +22,12 @@ tokio = ["native"]
 # running in your application.
 glib-main-loop = [ "libwebrtc/glib-main-loop" ]
 
+# Leaves out LiveKit's own NVENC and VAAPI encoders, for applications that bring
+# their own encoder and publish with `VideoEncoderBackend::PreEncoded`. A sender
+# starts on the first encoder that fits its codec and moves to the requested
+# backend a moment later, so with this feature `Software` never touches a driver.
+without-gpu-encoders = ["libwebrtc/without-gpu-encoders"]
+
 # Note that the following features only change the behavior of tokio-tungstenite.
 # It doesn't change the behavior of libwebrtc/webrtc-sys
 native-tls = ["livekit-signaling/native-tls"]
@@ -48,6 +54,7 @@ check = [
     ["native", "rustls-tls-native-roots"],
     ["native", "rustls-tls-webpki-roots"],
     ["native", "rustls-tls-webpki-roots", "glib-main-loop"],
+    ["native", "without-gpu-encoders"],
     ["native", "__lk-internal"],
 ]
 

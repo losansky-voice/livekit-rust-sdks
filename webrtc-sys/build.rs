@@ -127,6 +127,11 @@ fn main() {
     ]);
     builder.define("WEBRTC_APM_DEBUG_DUMP", "0");
 
+    let without_gpu_encoders = env::var_os("CARGO_FEATURE_WITHOUT_GPU_ENCODERS").is_some();
+    if without_gpu_encoders {
+        builder.define("LIVEKIT_WITHOUT_GPU_ENCODERS", "1");
+    }
+
     println!("cargo:rustc-link-search=native={}", webrtc_lib.to_str().unwrap());
 
     for (key, value) in webrtc_sys_build::webrtc_defines() {
@@ -202,7 +207,7 @@ fn main() {
             let x86 = target_arch == "x86_64" || target_arch == "i686";
             let arm = target_arch == "aarch64" || target_arch.contains("arm");
 
-            if x86 {
+            if x86 && !without_gpu_encoders {
                 if let Some(libva_include) = pkg_config::get_variable("libva", "includedir").ok() {
                     // Do not use pkg_config::probe_library because libva is dlopened
                     // and pkg_config::probe_library would link it.

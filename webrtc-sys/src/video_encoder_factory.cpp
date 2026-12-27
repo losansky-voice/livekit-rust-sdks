@@ -16,6 +16,13 @@
 
 #include "livekit/video_encoder_factory.h"
 
+// The build script defines this for the feature `without-gpu-encoders`. The
+// NVIDIA decoders stay available.
+#if defined(LIVEKIT_WITHOUT_GPU_ENCODERS)
+#undef USE_NVIDIA_VIDEO_CODEC
+#undef USE_VAAPI_VIDEO_CODEC
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
