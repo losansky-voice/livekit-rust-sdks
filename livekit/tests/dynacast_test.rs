@@ -25,6 +25,7 @@ use {
         options::{TrackPublishOptions, VideoCodec},
         prelude::*,
         track::{PublishingLayerQuality, VideoQuality},
+        SimulateScenario,
     },
     std::{
         collections::{BTreeSet, HashMap},
@@ -512,6 +513,61 @@ async fn test_dynacast_layers_stay_paused_after_renegotiation() -> Result<()> {
 
     let layers = pub_video_track.publishing_layers();
     assert!(only_low(&layers), "expected only Low active after renegotiation, got {:?}", layers);
+
+    Ok(())
+}
+
+/// Verifies that a resume turns paused layers on, and that the next demand of the server counts.
+///
+/// The server sends its demand only when it changes, so one that was lost with the signal link
+/// would leave a layer off for good.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn test_dynacast_layers_are_on_after_resume() -> Result<()> {
+    let mut pub_room_opts = RoomOptions::default();
+    pub_room_opts.dynacast = true;
+    let pub_options = TestRoomOptions { room: pub_room_opts, ..Default::default() };
+
+    let mut rooms = test_rooms_with_options([pub_options, TestRoomOptions::default()]).await?;
+    let (pub_room, mut pub_events) = rooms.remove(0);
+    let (_sub_room, mut sub_events) = rooms.remove(0);
+
+    let pub_room = Arc::new(pub_room);
+    let solid_params = SolidColorParams { width: 1280, height: 720, luma: 128 };
+    let mut solid_track = SolidColorTrack::new(pub_room.clone(), solid_params);
+    solid_track.publish(VideoCodec::VP8, true).await?;
+
+    let sub_publication: RemoteTrackPublication = timeout(Duration::from_secs(15), async {
+        loop {
+            let Some(event) = sub_events.recv().await else {
+                return Err(anyhow!("Event channel closed before TrackSubscribed"));
+            };
+            if let RoomEvent::TrackSubscribed { publication, .. } = event {
+                return Ok(publication);
+            }
+        }
+    })
+    .await??;
+    let pub_video_track = publisher_video_track(&pub_room)?;
+    let wait = Duration::from_secs(30);
+    let all_off = |layers: &[PublishingLayer]| layers.iter().all(|layer| !layer.active);
+    let all_on = |layers: &[PublishingLayer]| layers.iter().all(|layer| layer.active);
+
+    sub_publication.set_subscribed(false);
+    wait_for_layers(&pub_video_track, "without subscriber", wait, all_off).await?;
+
+    pub_room.simulate_scenario(SimulateScenario::SignalReconnect).await?;
+    timeout(wait, async {
+        while !matches!(pub_events.recv().await, Some(RoomEvent::Reconnected) | None) {}
+    })
+    .await?;
+    wait_for_layers(&pub_video_track, "after resume", Duration::from_secs(1), all_on).await?;
+
+    // A subscriber who comes and goes makes the server send its demand again.
+    sub_publication.set_subscribed(true);
+    time::sleep(Duration::from_secs(2)).await;
+    sub_publication.set_subscribed(false);
+    wait_for_layers(&pub_video_track, "without subscriber again", wait, all_off).await?;
 
     Ok(())
 }

@@ -2023,8 +2023,23 @@ impl RoomSession {
         if self.update_connection_state(ConnectionState::Reconnecting) {
             self.dispatcher.dispatch(&RoomEvent::Reconnecting);
         }
+        // Already here, so that whoever joins while the signal link is down sees something.
+        self.publish_all_layers();
 
         let _ = tx.send(());
+    }
+
+    /// See [`LocalVideoTrack::publish_all_layers`].
+    fn publish_all_layers(&self) {
+        if !self.options.dynacast {
+            return;
+        }
+        for publication in self.local_participant.track_publications().values() {
+            let Some(LocalTrack::Video(track)) = publication.track() else { continue };
+            if let Err(e) = track.publish_all_layers() {
+                log::warn!("dynacast: failed to turn publishing layers on: {}", e);
+            }
+        }
     }
 
     fn handle_resumed(self: &Arc<Self>, tx: oneshot::Sender<()>) {
@@ -2045,6 +2060,8 @@ impl RoomSession {
         _reconnect_repsonse: proto::ReconnectResponse,
         tx: oneshot::Sender<()>,
     ) {
+        // The old link may have delivered something after the resume began.
+        self.publish_all_layers();
         tokio::spawn({
             let session = self.clone();
             async move {

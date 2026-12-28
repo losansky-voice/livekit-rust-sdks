@@ -389,6 +389,31 @@ impl LocalVideoTrack {
         self.apply_publishing_layers(&qualities)
     }
 
+    /// Turns every layer on until the server says again which ones it needs.
+    ///
+    /// The server sends its demand only when it changes. A change that was sent while the signal
+    /// link was down is lost, and a layer that stayed off would never come back for a subscriber
+    /// who joined in the meantime.
+    pub(crate) fn publish_all_layers(&self) -> RoomResult<()> {
+        *self.subscribed_qualities.lock() = None;
+        let Some(transceiver) = self.transceiver() else {
+            return Ok(());
+        };
+        let sender = transceiver.sender();
+        let mut params = sender.parameters();
+        if params.encodings.iter().all(|encoding| encoding.active) {
+            return Ok(());
+        }
+        for encoding in &mut params.encodings {
+            encoding.active = true;
+        }
+        sender
+            .set_parameters(params)
+            .map_err(|e| RoomError::Internal(format!("failed to set sender parameters: {}", e)))?;
+        log::debug!("dynacast: all layers ON until the server asks again");
+        Ok(())
+    }
+
     fn apply_publishing_layers(&self, qualities: &[proto::SubscribedQuality]) -> RoomResult<()> {
         let transceiver = self.transceiver().ok_or_else(|| {
             RoomError::Internal("cannot set publishing layers: no transceiver".into())
@@ -475,7 +500,14 @@ fn merge_qualities(
 
 #[cfg(test)]
 mod tests {
-    use libwebrtc::{prelude::VideoResolution, video_source::native::NativeVideoSource};
+    use libwebrtc::{
+        peer_connection_factory::RtcConfiguration,
+        prelude::VideoResolution,
+        rtp_parameters::RtpEncodingParameters,
+        rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
+        video_source::native::NativeVideoSource,
+    };
+    use proto::VideoQuality::{High, Low, Medium};
 
     use super::*;
 
@@ -491,6 +523,42 @@ mod tests {
 
     fn quality(quality: proto::VideoQuality, enabled: bool) -> proto::SubscribedQuality {
         proto::SubscribedQuality { quality: quality as i32, enabled }
+    }
+
+    /// Messages of the server can get lost while the signal link is down, so what it asked for
+    /// before says nothing once the link is back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn publishing_everything_forgets_what_the_server_asked_for() {
+        let source = NativeVideoSource::new(VideoResolution { width: 16, height: 16 }, false);
+        let track = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+        track.publish_all_layers().unwrap(); // Not published yet, so there is nothing to do.
+
+        let factory = LkRuntime::instance().pc_factory().clone();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let encoding = |rid: &str| RtpEncodingParameters { rid: rid.into(), ..Default::default() };
+        let init = RtpTransceiverInit {
+            direction: RtpTransceiverDirection::SendOnly,
+            stream_ids: Vec::new(),
+            send_encodings: vec![encoding("q"), encoding("h"), encoding("f")],
+        };
+        let transceiver = pc.add_transceiver(track.rtc_track().into(), init).unwrap();
+        track.set_transceiver(Some(transceiver));
+        let active = || track.publishing_layers().iter().map(|l| l.active).collect::<Vec<_>>();
+        assert_eq!(active(), [true; 3]);
+
+        let off = [Low, Medium, High].map(|layer| quality(layer, false));
+        track.set_publishing_layers(&off).unwrap();
+        assert_eq!(active(), [false; 3]);
+        track.publish_all_layers().unwrap();
+        assert_eq!(active(), [true; 3]);
+        // A later answer to the publisher's offer must not bring the old state back.
+        track.refresh_publishing_layers().unwrap();
+        assert_eq!(active(), [true; 3]);
+        // The next message counts again.
+        track.set_publishing_layers(&off[1..]).unwrap();
+        assert_eq!(active(), [true, false, false]);
+        pc.close();
     }
 
     #[test]

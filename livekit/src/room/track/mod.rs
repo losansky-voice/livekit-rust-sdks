@@ -214,13 +214,14 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
     }
     drop(info);
 
+    // A disabled track is always muted, so nobody mistakes a muted one for one that was taken away.
     if muted {
+        inner.info.write().muted = true;
         inner.rtc_track.set_enabled(false);
     } else {
         inner.rtc_track.set_enabled(true);
+        inner.info.write().muted = false;
     }
-
-    inner.info.write().muted = muted;
 
     if muted {
         if let Some(on_mute) = inner.events.lock().muted.as_ref() {
