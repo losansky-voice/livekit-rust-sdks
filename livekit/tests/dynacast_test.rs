@@ -519,8 +519,8 @@ async fn test_dynacast_layers_stay_paused_after_renegotiation() -> Result<()> {
 
 /// Verifies that a resume turns paused layers on, and that the next demand of the server counts.
 ///
-/// The server sends its demand only when it changes, so one that was lost with the signal link
-/// would leave a layer off for good.
+/// The server repeats its demand only seconds after a resume, and one that was lost with the signal
+/// link would leave a layer off until then.
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn test_dynacast_layers_are_on_after_resume() -> Result<()> {

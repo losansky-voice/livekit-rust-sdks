@@ -63,4 +63,4 @@ jobs:
       - run: cargo test -p webrtc-sys --lib external_video_decoder
       - run: cargo test -p libwebrtc --test external_decoder
       - run: cargo test -p libwebrtc --lib --features without-gpu-encoders rtp_sender
-      - run: cargo test -p livekit --lib publishing_everything
+      - run: cargo test -p livekit --lib local_video_track

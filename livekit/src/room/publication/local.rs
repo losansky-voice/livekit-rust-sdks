@@ -126,14 +126,8 @@ impl LocalTrackPublication {
         // Holding the options lock serializes concurrent calls, and the cached protection changes
         // only once the sender accepted it, so a republish never reads a rejected value.
         let mut options = self.local.publish_options.lock();
-        if let Some(transceiver) = match &track {
-            LocalTrack::Video(track) => track.transceiver(),
-            LocalTrack::Audio(_) => None,
-        } {
-            let sender = transceiver.sender();
-            let mut params = sender.parameters();
-            params.set_fec_protection(Some(protection.into()));
-            sender.set_parameters(params)?;
+        if let LocalTrack::Video(track) = &track {
+            track.set_fec_protection(protection.into())?;
         }
         options.fec = protection;
         Ok(())

@@ -24,6 +24,7 @@ use libwebrtc::{
         self, PacketTrailerHandler, PublishTimingObserver as RtcPublishTimingObserver,
     },
     prelude::*,
+    rtp_parameters::RtpFecProtection,
     stats::RtcStats,
 };
 use livekit_protocol as proto;
@@ -108,6 +109,9 @@ pub struct LocalVideoTrack {
     packet_trailer_handler: Arc<Mutex<Option<PacketTrailerHandler>>>,
     publish_timing_tx: Arc<Mutex<Option<broadcast::Sender<PublishTimingEvent>>>>,
     /// Last qualities requested by dynacast, re-applied after renegotiation.
+    ///
+    /// Held while the parameters of the sender are read or changed: WebRTC refuses parameters
+    /// if anybody has read them since the writer did, and a refused demand would be lost.
     subscribed_qualities: Arc<Mutex<Option<Vec<proto::SubscribedQuality>>>>,
     /// The runtime whose factory created the native track. Its threads must outlive the track,
     /// which can be created before any room exists, e.g. for `RoomOptions::publish_tracks`.
@@ -359,6 +363,7 @@ impl LocalVideoTrack {
             log::debug!("dynacast: no transceiver, returning empty layers");
             return Vec::new();
         };
+        let _guard = self.subscribed_qualities.lock();
         let params = transceiver.sender().parameters();
         params
             .encodings
@@ -377,25 +382,40 @@ impl LocalVideoTrack {
         &self,
         qualities: &[proto::SubscribedQuality],
     ) -> RoomResult<()> {
-        merge_qualities(self.subscribed_qualities.lock().get_or_insert_with(Vec::new), qualities);
+        let mut cached = self.subscribed_qualities.lock();
+        merge_qualities(cached.get_or_insert_with(Vec::new), qualities);
         self.apply_publishing_layers(qualities)
     }
 
     /// Re-applies the last dynacast qualities, since renegotiation re-enables paused layers.
     pub(crate) fn refresh_publishing_layers(&self) -> RoomResult<()> {
-        let Some(qualities) = self.subscribed_qualities.lock().clone() else {
+        let cached = self.subscribed_qualities.lock();
+        let Some(qualities) = cached.as_ref() else {
             return Ok(());
         };
-        self.apply_publishing_layers(&qualities)
+        self.apply_publishing_layers(qualities)
+    }
+
+    /// Changes how the sent video is protected against loss. Does nothing before publishing.
+    pub(crate) fn set_fec_protection(&self, protection: RtpFecProtection) -> Result<(), RtcError> {
+        let Some(transceiver) = self.transceiver() else {
+            return Ok(());
+        };
+        let _guard = self.subscribed_qualities.lock();
+        let sender = transceiver.sender();
+        let mut params = sender.parameters();
+        params.set_fec_protection(Some(protection));
+        sender.set_parameters(params)
     }
 
     /// Turns every layer on until the server says again which ones it needs.
     ///
-    /// The server sends its demand only when it changes. A change that was sent while the signal
-    /// link was down is lost, and a layer that stayed off would never come back for a subscriber
-    /// who joined in the meantime.
+    /// A demand that the server sent while the signal link was down is lost. It may repeat it only
+    /// seconds after a resume, and until then a subscriber who joined in the meantime would get
+    /// nothing from a layer that stayed off.
     pub(crate) fn publish_all_layers(&self) -> RoomResult<()> {
-        *self.subscribed_qualities.lock() = None;
+        let mut cached = self.subscribed_qualities.lock();
+        *cached = None;
         let Some(transceiver) = self.transceiver() else {
             return Ok(());
         };
@@ -414,6 +434,7 @@ impl LocalVideoTrack {
         Ok(())
     }
 
+    /// The caller holds `subscribed_qualities`.
     fn apply_publishing_layers(&self, qualities: &[proto::SubscribedQuality]) -> RoomResult<()> {
         let transceiver = self.transceiver().ok_or_else(|| {
             RoomError::Internal("cannot set publishing layers: no transceiver".into())
@@ -500,6 +521,8 @@ fn merge_qualities(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use libwebrtc::{
         peer_connection_factory::RtcConfiguration,
         prelude::VideoResolution,
@@ -525,15 +548,9 @@ mod tests {
         proto::SubscribedQuality { quality: quality as i32, enabled }
     }
 
-    /// Messages of the server can get lost while the signal link is down, so what it asked for
-    /// before says nothing once the link is back.
+    /// Gives the track a sender with three layers, as publishing it would.
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn publishing_everything_forgets_what_the_server_asked_for() {
-        let source = NativeVideoSource::new(VideoResolution { width: 16, height: 16 }, false);
-        let track = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
-        track.publish_all_layers().unwrap(); // Not published yet, so there is nothing to do.
-
+    fn send_three_layers(track: &LocalVideoTrack) -> PeerConnection {
         let factory = LkRuntime::instance().pc_factory().clone();
         let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
         let encoding = |rid: &str| RtpEncodingParameters { rid: rid.into(), ..Default::default() };
@@ -544,6 +561,19 @@ mod tests {
         };
         let transceiver = pc.add_transceiver(track.rtc_track().into(), init).unwrap();
         track.set_transceiver(Some(transceiver));
+        pc
+    }
+
+    /// Messages of the server can get lost while the signal link is down, so what it asked for
+    /// before says nothing once the link is back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn publishing_everything_forgets_what_the_server_asked_for() {
+        let source = NativeVideoSource::new(VideoResolution { width: 16, height: 16 }, false);
+        let track = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+        track.publish_all_layers().unwrap(); // Not published yet, so there is nothing to do.
+
+        let pc = send_three_layers(&track);
         let active = || track.publishing_layers().iter().map(|l| l.active).collect::<Vec<_>>();
         assert_eq!(active(), [true; 3]);
 
@@ -558,6 +588,33 @@ mod tests {
         // The next message counts again.
         track.set_publishing_layers(&off[1..]).unwrap();
         assert_eq!(active(), [true, false, false]);
+        pc.close();
+    }
+
+    /// WebRTC refuses parameters if somebody has read them since the writer did, so an application
+    /// that looks at the layers must not make a demand of the server fail.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn reading_the_layers_does_not_disturb_a_demand() {
+        let source = NativeVideoSource::new(VideoResolution { width: 16, height: 16 }, false);
+        let track = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+        let pc = send_three_layers(&track);
+        let is_done = AtomicBool::new(false);
+        let refused = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_done.load(Ordering::Relaxed) {
+                    track.publishing_layers();
+                }
+            });
+            let demands = (0..500).map(|round| {
+                let wanted = [Low, Medium, High].map(|layer| quality(layer, round % 2 == 1));
+                track.set_publishing_layers(&wanted)
+            });
+            let refused = demands.filter(|result| result.is_err()).count();
+            is_done.store(true, Ordering::Relaxed);
+            refused
+        });
+        assert_eq!(refused, 0, "of 500 demands");
         pc.close();
     }
 
