@@ -1882,6 +1882,11 @@ impl SessionInner {
                     );
                 }
             }
+            RtcEvent::PathChange { target } => {
+                if target == SignalTarget::Publisher {
+                    self.send_key_frames();
+                }
+            }
             RtcEvent::DataChannel { data_channel, target } => {
                 // In single PC mode, subscriber data channels come from publisher target
                 let is_subscriber_dc = if self.single_pc_mode {
@@ -2676,6 +2681,22 @@ impl SessionInner {
             publisher_disconnect: self.publisher_pc.disconnect_generation(),
             subscriber_connected,
             subscriber_disconnect,
+        }
+    }
+
+    /// Makes every published video decodable again without waiting for a subscriber to ask.
+    ///
+    /// Until an ICE restart has settled on its new path the server drops what arrives. If the last
+    /// packets of a frame are lost there and not sent again, a subscriber notices only after its
+    /// own timeout of about 3 s, and its picture stands still until then.
+    fn send_key_frames(&self) {
+        for sender in self.publisher_pc.peer_connection().senders() {
+            if !matches!(sender.track(), Some(MediaStreamTrack::Video(_))) {
+                continue;
+            }
+            if let Err(e) = sender.generate_key_frame() {
+                log::debug!("no keyframe after the path of the publisher changed: {}", e);
+            }
         }
     }
 

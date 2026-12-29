@@ -41,14 +41,16 @@ use {
     common::{
         audio::{SineParameters, SineTrack},
         test_rooms,
+        video::{SolidColorParams, SolidColorTrack},
     },
     libwebrtc::{
         native::create_random_uuid,
         prelude::{RtcVideoSource, VideoResolution},
+        stats::RtcStats,
         video_source::native::NativeVideoSource,
     },
     livekit::{
-        options::TrackPublishOptions,
+        options::{TrackPublishOptions, VideoCodec},
         track::{LocalTrack, LocalVideoTrack},
         ConnectionState, HoldSignalCloses, Room, RoomEvent, RoomOptions, SimulateScenario,
     },
@@ -140,6 +142,51 @@ async fn test_full_reconnect_with_published_track_recovers() -> Result<()> {
         .publish_track(LocalTrack::Video(track), TrackPublishOptions::default())
         .await?;
     assert_recovers(room, events, SimulateScenario::FullReconnect).await
+}
+
+/// The server drops what arrives until an ICE restart has settled on its new path. A keyframe
+/// afterwards spares subscribers the wait for their own timeout.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn test_signal_reconnect_is_followed_by_a_keyframe() -> Result<()> {
+    let (room, _events) = test_rooms(1).await?.pop().unwrap();
+    let room = Arc::new(room);
+    let params = SolidColorParams { width: 320, height: 180, luma: 128 };
+    let mut solid = SolidColorTrack::new(room.clone(), params);
+    solid.publish(VideoCodec::VP8, false).await?;
+    let publication = room.local_participant().track_publications().into_values().next().unwrap();
+    let Some(LocalTrack::Video(track)) = publication.track() else {
+        bail!("the published track is no video");
+    };
+    let keyframes = || async {
+        let stats = track.get_stats().await?;
+        let counts = stats.iter().filter_map(|stats| match stats {
+            RtcStats::OutboundRtp(stats) => Some(stats.outbound.key_frames_encoded),
+            _ => None,
+        });
+        anyhow::Ok(counts.sum::<u32>())
+    };
+    timeout(Duration::from_secs(15), async {
+        while keyframes().await? == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    // The server may ask for more while the stream opens.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = keyframes().await?;
+
+    room.simulate_scenario(SimulateScenario::SignalReconnect).await?;
+    timeout(Duration::from_secs(3), async {
+        while keyframes().await? == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| anyhow!("no keyframe within 3 s"))??;
+    Ok(())
 }
 
 /// A full reconnect removes every remote participant before rejoining. `Reconnecting` must be

@@ -38,6 +38,10 @@ pub enum RtcEvent {
         state: PeerConnectionState,
         target: proto::SignalTarget,
     },
+    /// Packets take another network path from now on.
+    PathChange {
+        target: proto::SignalTarget,
+    },
     DataChannel {
         data_channel: DataChannel,
         target: proto::SignalTarget,
@@ -73,6 +77,15 @@ fn on_connection_state_change(
 ) -> rtc::peer_connection::OnConnectionChange {
     Box::new(move |state| {
         let _ = emitter.send(RtcEvent::ConnectionChange { state, target });
+    })
+}
+
+fn on_path_change(
+    target: proto::SignalTarget,
+    emitter: RtcEmitter,
+) -> rtc::peer_connection::OnIceSelectedCandidatePairChange {
+    Box::new(move || {
+        let _ = emitter.send(RtcEvent::PathChange { target });
     })
 }
 
@@ -142,6 +155,11 @@ pub fn forward_pc_events(transport: &mut PeerTransport, rtc_emitter: RtcEmitter)
     transport.peer_connection().on_track(Some(on_track(signal_target, rtc_emitter.clone())));
 
     transport.peer_connection().on_connection_state_change(Some(on_connection_state_change(
+        signal_target,
+        rtc_emitter.clone(),
+    )));
+
+    transport.peer_connection().on_ice_selected_candidate_pair_change(Some(on_path_change(
         signal_target,
         rtc_emitter.clone(),
     )));

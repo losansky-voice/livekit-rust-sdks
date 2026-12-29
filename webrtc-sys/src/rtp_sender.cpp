@@ -212,6 +212,13 @@ void RtpSender::set_parameters(RtpParameters params) const {
     throw BridgeException(serialize_error(to_error(error)));
 }
 
+void RtpSender::generate_key_frame() const {
+  // Without RIDs this means every layer.
+  auto error = sender_->GenerateKeyFrame({});
+  if (!error.ok())
+    throw BridgeException(serialize_error(to_error(error)));
+}
+
 void RtpSender::set_video_encoder_backend(VideoEncoderBackend backend) const {
   if (sender_->media_type() != webrtc::MediaType::VIDEO) {
     RTC_LOG(LS_WARNING)

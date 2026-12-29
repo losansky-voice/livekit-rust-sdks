@@ -35,8 +35,9 @@ use crate::{
     peer_connection::{
         AnswerOptions, BitrateSettings, IceCandidateError, IceConnectionState, IceGatheringState,
         OfferOptions, OnConnectionChange, OnDataChannel, OnIceCandidate, OnIceCandidateError,
-        OnIceConnectionChange, OnIceGatheringChange, OnNegotiationNeeded, OnSignalingChange,
-        OnTrack, PeerConnectionState, SignalingState, TrackEvent,
+        OnIceConnectionChange, OnIceGatheringChange, OnIceSelectedCandidatePairChange,
+        OnNegotiationNeeded, OnSignalingChange, OnTrack, PeerConnectionState, SignalingState,
+        TrackEvent,
     },
     peer_connection_factory::{
         ContinualGatheringPolicy, IceServer, IceTransportsType, RtcConfiguration,
@@ -512,6 +513,13 @@ impl PeerConnection {
         *self.observer.ice_gathering_change_handler.lock() = f;
     }
 
+    pub fn on_ice_selected_candidate_pair_change(
+        &self,
+        f: Option<OnIceSelectedCandidatePairChange>,
+    ) {
+        *self.observer.ice_selected_candidate_pair_change_handler.lock() = f;
+    }
+
     pub fn on_negotiation_needed(&self, f: Option<OnNegotiationNeeded>) {
         *self.observer.negotiation_needed_handler.lock() = f;
     }
@@ -533,6 +541,7 @@ pub struct PeerObserver {
     pub ice_candidate_error_handler: Mutex<Option<OnIceCandidateError>>,
     pub ice_connection_change_handler: Mutex<Option<OnIceConnectionChange>>,
     pub ice_gathering_change_handler: Mutex<Option<OnIceGatheringChange>>,
+    pub ice_selected_candidate_pair_change_handler: Mutex<Option<OnIceSelectedCandidatePairChange>>,
     pub negotiation_needed_handler: Mutex<Option<OnNegotiationNeeded>>,
     pub signaling_change_handler: Mutex<Option<OnSignalingChange>>,
     pub track_handler: Mutex<Option<OnTrack>>,
@@ -614,6 +623,9 @@ impl sys_pcf::PeerConnectionObserver for PeerObserver {
         &self,
         _event: sys_pcf::ffi::CandidatePairChangeEvent,
     ) {
+        if let Some(f) = self.ice_selected_candidate_pair_change_handler.lock().as_mut() {
+            f();
+        }
     }
 
     fn on_add_track(

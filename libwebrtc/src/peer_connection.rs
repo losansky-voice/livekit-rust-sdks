@@ -139,6 +139,7 @@ pub type OnIceCandidate = Box<dyn FnMut(IceCandidate) + Send + Sync>;
 pub type OnIceCandidateError = Box<dyn FnMut(IceCandidateError) + Send + Sync>;
 pub type OnIceConnectionChange = Box<dyn FnMut(IceConnectionState) + Send + Sync>;
 pub type OnIceGatheringChange = Box<dyn FnMut(IceGatheringState) + Send + Sync>;
+pub type OnIceSelectedCandidatePairChange = Box<dyn FnMut() + Send + Sync>;
 pub type OnNegotiationNeeded = Box<dyn FnMut(u32) + Send + Sync>;
 pub type OnSignalingChange = Box<dyn FnMut(SignalingState) + Send + Sync>;
 pub type OnTrack = Box<dyn FnMut(TrackEvent) + Send + Sync>;
@@ -301,6 +302,15 @@ impl PeerConnection {
 
     pub fn on_ice_gathering_state_change(&self, f: Option<OnIceGatheringChange>) {
         self.handle.on_ice_gathering_state_change(f)
+    }
+
+    /// Called when packets take another network path from now on, for example after an ICE
+    /// restart. The first path of a connection counts as well.
+    pub fn on_ice_selected_candidate_pair_change(
+        &self,
+        f: Option<OnIceSelectedCandidatePairChange>,
+    ) {
+        self.handle.on_ice_selected_candidate_pair_change(f)
     }
 
     pub fn on_negotiation_needed(&self, f: Option<OnNegotiationNeeded>) {

@@ -91,6 +91,11 @@ impl RtpSender {
     pub fn set_video_encoder_backend(&self, backend: VideoEncoderBackend) {
         self.handle.set_video_encoder_backend(backend)
     }
+
+    /// Asks the encoders of this sender for a keyframe, as a receiver would with a PLI.
+    pub fn generate_key_frame(&self) -> Result<(), RtcError> {
+        self.handle.generate_key_frame()
+    }
 }
 
 impl Debug for RtpSender {
