@@ -43,6 +43,7 @@
 #include "livekit/video_decoder_factory.h"
 #include "livekit/video_encoder_factory.h"
 #include "livekit/webrtc.h"
+#include "rtc_base/network_constants.h"
 #include "rtc_base/thread.h"
 #include "webrtc-sys/src/peer_connection.rs.h"
 #include "webrtc-sys/src/peer_connection_factory.rs.h"
@@ -235,7 +236,17 @@ std::shared_ptr<PeerConnection> PeerConnectionFactory::create_peer_connection(
   std::shared_ptr<PeerConnection> pc = std::make_shared<PeerConnection>(
       rtc_runtime_, peer_factory_, std::move(observer));
 
-  if (!pc->Initialize(to_native_rtc_configuration(config))) {
+  // The factory hands its options to the connections created after them. In one
+  // task on the signaling thread, no other connection gets in between.
+  bool initialized = rtc_runtime_->signaling_thread()->BlockingCall([&] {
+    webrtc::PeerConnectionFactoryInterface::Options options;
+    if (config.include_loopback) {
+      options.network_ignore_mask &= ~webrtc::ADAPTER_TYPE_LOOPBACK;
+    }
+    peer_factory_->SetOptions(options);
+    return pc->Initialize(to_native_rtc_configuration(config));
+  });
+  if (!initialized) {
     throw BridgeException(serialize_error(to_error(webrtc::RTCError(
         webrtc::RTCErrorType::INTERNAL_ERROR, "failed to initialize pc"))));
   }

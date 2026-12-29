@@ -104,6 +104,8 @@ pub mod ffi {
         // WARP/SNAP: enable SCTP-INIT-in-SDP. Must be carried consistently across
         // create + set_configuration (it is an immutable RTCConfiguration field).
         pub enable_sctp_snap: bool,
+        // Only read when the connection is created.
+        pub include_loopback: bool,
     }
 
     extern "C++" {

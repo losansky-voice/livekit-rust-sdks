@@ -60,6 +60,11 @@ pub struct RtcConfiguration {
     /// `enable_sctp_snap` RTCConfiguration field, so it must be set the same at
     /// PeerConnection creation and every set_configuration.
     pub enable_sctp_snap: bool,
+    /// Also gather candidates on loopback interfaces, which WebRTC ignores by
+    /// default. Windows reaches a peer that only listens on a loopback address
+    /// from such a candidate alone. Takes effect when the PeerConnection is
+    /// created, not in set_configuration.
+    pub include_loopback: bool,
 }
 
 impl Default for RtcConfiguration {
@@ -69,6 +74,7 @@ impl Default for RtcConfiguration {
             continual_gathering_policy: ContinualGatheringPolicy::GatherContinually,
             ice_transport_type: IceTransportsType::All,
             enable_sctp_snap: false,
+            include_loopback: false,
         }
     }
 }

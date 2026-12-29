@@ -356,6 +356,7 @@ mod tests {
             continual_gathering_policy: ContinualGatheringPolicy::GatherOnce,
             ice_transport_type: IceTransportsType::All,
             enable_sctp_snap: false,
+            include_loopback: false,
         };
 
         let bob = factory.create_peer_connection(config.clone()).unwrap();
@@ -406,5 +407,44 @@ mod tests {
 
         alice.close();
         bob.close();
+    }
+
+    /// Addresses of the host candidates that a connection gathers for itself.
+    async fn gathered_addresses(factory: &PeerConnectionFactory, loopback: bool) -> Vec<String> {
+        let config = RtcConfiguration {
+            continual_gathering_policy: ContinualGatheringPolicy::GatherOnce,
+            include_loopback: loopback,
+            ..Default::default()
+        };
+        let pc = factory.create_peer_connection(config).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Option<String>>();
+        let done = tx.clone();
+        pc.on_ice_candidate(Some(Box::new(move |candidate| {
+            let _ = tx.send(Some(candidate.candidate()));
+        })));
+        pc.on_ice_gathering_state_change(Some(Box::new(move |state| {
+            if state == IceGatheringState::Complete {
+                let _ = done.send(None);
+            }
+        })));
+        pc.create_data_channel("test_dc", DataChannelInit::default()).unwrap();
+        let offer = pc.create_offer(OfferOptions::default()).await.unwrap();
+        pc.set_local_description(offer).await.unwrap();
+
+        let mut addresses = Vec::new();
+        while let Some(candidate) = rx.recv().await.unwrap() {
+            addresses.push(candidate.split(' ').nth(4).unwrap().to_owned());
+        }
+        pc.close();
+        addresses
+    }
+
+    #[tokio::test]
+    async fn loopback_is_only_gathered_on_request() {
+        let factory = PeerConnectionFactory::default();
+        for loopback in [false, true, false] {
+            let addresses = gathered_addresses(&factory, loopback).await;
+            assert_eq!(addresses.iter().any(|a| a == "127.0.0.1"), loopback, "{addresses:?}");
+        }
     }
 }
