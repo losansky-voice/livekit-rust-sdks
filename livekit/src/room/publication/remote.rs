@@ -16,12 +16,13 @@ use std::{
     fmt::Debug,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
 use parking_lot::{Mutex, RwLock};
+use tokio::sync::mpsc;
 
 use super::{PermissionStatus, SubscriptionStatus, TrackPublication, TrackPublicationInner};
 use crate::{e2ee::EncryptionType, options::FecProtection, prelude::*, track::VideoQuality};
@@ -77,6 +78,9 @@ struct RemoteInner {
     /// Serializes the track settings sent for this publication. It lives with the publication, so
     /// registering its callbacks again keeps the same order.
     settings_lock: tokio::sync::Mutex<()>,
+    /// Queue of the subscription changes of this publication, so that they reach the SFU in the
+    /// order they were made. Like `settings_lock` it outlives a registration of the callbacks.
+    subscription_changes: OnceLock<mpsc::UnboundedSender<bool>>,
     /// Set once the publication is removed or replaced, so queued settings are not sent anymore.
     retired: AtomicBool,
 }
@@ -140,6 +144,7 @@ impl RemoteTrackPublication {
                 }),
                 events: Default::default(),
                 settings_lock: tokio::sync::Mutex::new(()),
+                subscription_changes: OnceLock::new(),
                 retired: AtomicBool::new(false),
             }),
         }
@@ -156,6 +161,14 @@ impl RemoteTrackPublication {
     /// sent.
     pub(crate) fn settings_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.remote.settings_lock
+    }
+
+    /// Queue for subscription changes, created by the first caller.
+    pub(crate) fn subscription_changes(
+        &self,
+        create: impl FnOnce() -> mpsc::UnboundedSender<bool>,
+    ) -> mpsc::UnboundedSender<bool> {
+        self.remote.subscription_changes.get_or_init(create).clone()
     }
 
     /// Marks the publication as removed or replaced and clears its settings handlers, so neither

@@ -22,13 +22,16 @@ use std::{
 use libwebrtc::prelude::*;
 use livekit_protocol as proto;
 use parking_lot::Mutex;
-use tokio::time::timeout;
+use tokio::{sync::mpsc, time::timeout};
 
 use super::{
     ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
     ParticipantState, TrackKind,
 };
-use crate::{prelude::*, rtc_engine::RtcEngine, track::TrackError};
+use crate::{
+    prelude::*, room::publication::WeakRemoteTrackPublication, rtc_engine::RtcEngine,
+    track::TrackError,
+};
 
 const ADD_TRACK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -426,28 +429,20 @@ impl RemoteParticipant {
         };
 
         publication.on_subscription_update_needed({
-            let rtc_engine = self.inner.rtc_engine.clone();
-            let psid = self.sid();
-            move |publication, subscribed| {
-                let rtc_engine = rtc_engine.clone();
-                let psid = psid.clone();
-                tokio::spawn(async move {
-                    let tsid: String = publication.sid().into();
-                    let update_subscription = proto::UpdateSubscription {
-                        track_sids: vec![tsid.clone()],
-                        subscribe: subscribed,
-                        participant_tracks: vec![proto::ParticipantTracks {
-                            participant_sid: psid.into(),
-                            track_sids: vec![tsid],
-                        }],
-                    };
-
-                    let _ = rtc_engine
-                        .send_request(proto::signal_request::Message::Subscription(
-                            update_subscription,
-                        ))
-                        .await;
-                });
+            let changes = publication.subscription_changes(|| {
+                let rtc_engine = self.inner.rtc_engine.clone();
+                let psid = self.sid();
+                send_subscription_changes(publication.downgrade(), psid, move |update| {
+                    let rtc_engine = rtc_engine.clone();
+                    async move {
+                        let _ = rtc_engine
+                            .send_request(proto::signal_request::Message::Subscription(update))
+                            .await;
+                    }
+                })
+            });
+            move |_, subscribed| {
+                let _ = changes.send(subscribed);
             }
         });
 
@@ -654,6 +649,45 @@ impl RemoteParticipant {
     }
 }
 
+/// Starts the task that sends the subscription changes of one publication, one after the other.
+///
+/// Every change is sent, not only the latest: the SFU has to see an unsubscribe between two
+/// subscribes, because the track is already gone here. Changes of a retired publication are
+/// dropped, so they cannot reach a replacement with the same SID. The task ends with the
+/// publication.
+fn send_subscription_changes<F, Fut>(
+    publication: WeakRemoteTrackPublication,
+    participant: ParticipantSid,
+    send: F,
+) -> mpsc::UnboundedSender<bool>
+where
+    F: Fn(proto::UpdateSubscription) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (changes, mut changed) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(subscribe) = changed.recv().await {
+            let Some(publication) = publication.upgrade() else { return };
+            if publication.is_retired() {
+                return;
+            }
+            let track_sid = String::from(publication.sid());
+            // A send that waits must not keep it alive.
+            drop(publication);
+            let update = proto::UpdateSubscription {
+                track_sids: vec![track_sid.clone()],
+                subscribe,
+                participant_tracks: vec![proto::ParticipantTracks {
+                    participant_sid: participant.clone().into(),
+                    track_sids: vec![track_sid],
+                }],
+            };
+            send(update).await;
+        }
+    });
+    changes
+}
+
 /// Sends the publication's current track settings once earlier sends for it have completed.
 ///
 /// The SFU replaces every setting but FEC on each update, so an update repeats the current state:
@@ -793,6 +827,54 @@ mod tests {
         let mut sent = sent.into_inner();
         assert!(sent.len() <= 1, "one call sends at most one update");
         sent.pop()
+    }
+
+    /// What the queue sends for `changes`, if every send takes shorter than the one before.
+    async fn subscriptions_sent(
+        publication: &RemoteTrackPublication,
+        changes: &[bool],
+    ) -> Vec<bool> {
+        use std::{sync::Arc, time::Duration};
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let records = sent.clone();
+        let left = std::sync::atomic::AtomicU64::new(changes.len() as u64);
+        let participant = ParticipantSid::try_from("PA_sender".to_string()).unwrap();
+        let queue = super::send_subscription_changes(
+            publication.downgrade(),
+            participant,
+            move |update: proto::UpdateSubscription| {
+                let records = records.clone();
+                let left = left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(10 * left)).await;
+                    assert_eq!(update.track_sids, ["TR_video"]);
+                    records.lock().push(update.subscribe);
+                }
+            },
+        );
+        for change in changes {
+            queue.send(*change).unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = sent.lock().clone();
+        sent
+    }
+
+    /// The SFU keeps the last change it receives, so none may overtake another.
+    #[tokio::test]
+    async fn subscription_changes_keep_their_order() {
+        let publication = video_publication();
+        let changes = [false, true, false, true, true, false];
+        assert_eq!(subscriptions_sent(&publication, &changes).await, changes);
+    }
+
+    /// Its replacement after a full reconnect may have the same SID.
+    #[tokio::test]
+    async fn subscription_changes_of_a_retired_publication_are_dropped() {
+        let publication = video_publication();
+        publication.retire();
+        assert!(subscriptions_sent(&publication, &[true, false]).await.is_empty());
     }
 
     /// A blocked FEC send must read a newer quality request when it gets its turn.
