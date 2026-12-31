@@ -596,10 +596,7 @@ impl LocalParticipant {
 
         // The track may have been (un)muted after its AddTrackRequest was built, before the
         // publication existed to signal it.
-        let muted = track.is_muted();
-        if !muted {
-            track.enable();
-        }
+        let muted = track.enable_unless_muted();
         if muted != server_muted {
             if muted {
                 publication.mute();
@@ -1298,6 +1295,22 @@ impl LocalParticipant {
             )),
         }
     }
+}
+
+/// Tells the server whether the track is muted, in the background.
+pub(super) fn tell_mute_state(publication: &LocalTrackPublication, rtc_engine: &Arc<RtcEngine>) {
+    if !publication.request_mute_update() {
+        return;
+    }
+    let (publication, rtc_engine) = (publication.clone(), rtc_engine.clone());
+    tokio::spawn(async move {
+        let send = |request| async move {
+            if let Err(error) = rtc_engine.mute_track(request).await {
+                log::error!("could not tell the server whether the track is muted: {error:?}");
+            }
+        };
+        publication.send_mute_state(send).await;
+    });
 }
 
 #[cfg(test)]

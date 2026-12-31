@@ -223,6 +223,11 @@ impl LocalVideoTrack {
         self.inner.rtc_track.set_enabled(false);
     }
 
+    /// Enables the track unless it is muted, and returns whether it is.
+    pub(crate) fn enable_unless_muted(&self) -> bool {
+        super::enable_unless_muted(&self.inner)
+    }
+
     pub fn is_muted(&self) -> bool {
         self.inner.info.read().muted
     }

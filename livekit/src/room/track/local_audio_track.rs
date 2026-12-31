@@ -124,6 +124,11 @@ impl LocalAudioTrack {
         self.inner.rtc_track.set_enabled(false);
     }
 
+    /// Enables the track unless it is muted, and returns whether it is.
+    pub(crate) fn enable_unless_muted(&self) -> bool {
+        super::enable_unless_muted(&self.inner)
+    }
+
     pub fn is_muted(&self) -> bool {
         self.inner.info.read().muted
     }
@@ -189,5 +194,54 @@ mod tests {
         let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
         let track = LocalAudioTrack::create_audio_track("audio", RtcAudioSource::Native(source));
         assert!(Arc::ptr_eq(&track._runtime, &LkRuntime::instance()));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mute_tests {
+    use libwebrtc::{audio_source::native::NativeAudioSource, prelude::AudioSourceOptions};
+
+    use super::*;
+
+    /// Runs both at the same moment, many times, and counts how often the track was left audible
+    /// although muted, or silent although not.
+    fn mismatches(one: fn(&LocalAudioTrack), other: fn(&LocalAudioTrack)) -> usize {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let track = LocalAudioTrack::create_audio_track("audio", RtcAudioSource::Native(source));
+        let start = std::sync::Barrier::new(2);
+        let round = |round: usize| {
+            if round % 2 == 0 {
+                track.unmute();
+            } else {
+                track.mute();
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    one(&track);
+                });
+                start.wait();
+                // Another moment each time.
+                (0..round % 97 * 8).for_each(|_| std::hint::spin_loop());
+                other(&track);
+            });
+            track.is_enabled() == track.is_muted()
+        };
+        (0..10_000).filter(|index| round(*index)).count()
+    }
+
+    #[tokio::test]
+    async fn muting_and_unmuting_at_once_leaves_no_mismatch() {
+        assert_eq!(mismatches(LocalAudioTrack::mute, LocalAudioTrack::unmute), 0);
+    }
+
+    /// Publishing again after a reconnect enables the track. If that met a mute, the track went on
+    /// sending while everybody was told that it is muted.
+    #[tokio::test]
+    async fn publishing_does_not_enable_a_track_that_is_being_muted() {
+        let publish = |track: &LocalAudioTrack| {
+            track.enable_unless_muted();
+        };
+        assert_eq!(mismatches(LocalAudioTrack::mute, publish), 0);
     }
 }

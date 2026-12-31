@@ -182,6 +182,8 @@ pub(super) struct TrackInner {
     info: RwLock<TrackInfo>,
     rtc_track: MediaStreamTrack,
     events: Mutex<TrackEvents>,
+    /// Held while muting and unmuting, so that `muted` and the enabled state always change together.
+    switch: Mutex<()>,
 }
 
 pub(super) fn new_inner(
@@ -203,24 +205,26 @@ pub(super) fn new_inner(
         }),
         rtc_track,
         events: Default::default(),
+        switch: Default::default(),
     }
 }
 
 /// This is only called for local tracks
 pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
-    let info = inner.info.read();
-    if info.muted == muted {
-        return;
-    }
-    drop(info);
+    {
+        let _switch = inner.switch.lock();
+        if inner.info.read().muted == muted {
+            return;
+        }
 
-    // A disabled track is always muted, so nobody mistakes a muted one for one that was taken away.
-    if muted {
-        inner.info.write().muted = true;
-        inner.rtc_track.set_enabled(false);
-    } else {
-        inner.rtc_track.set_enabled(true);
-        inner.info.write().muted = false;
+        // A disabled track is always muted, so nobody mistakes a muted one for one that was taken away.
+        if muted {
+            inner.info.write().muted = true;
+            inner.rtc_track.set_enabled(false);
+        } else {
+            inner.rtc_track.set_enabled(true);
+            inner.info.write().muted = false;
+        }
     }
 
     if muted {
@@ -230,6 +234,16 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
     } else if let Some(on_unmute) = inner.events.lock().unmuted.as_ref() {
         on_unmute(track.clone());
     }
+}
+
+/// Enables the track, but never one that is muted or being muted meanwhile. Returns whether it is muted.
+pub(super) fn enable_unless_muted(inner: &TrackInner) -> bool {
+    let _switch = inner.switch.lock();
+    let muted = inner.info.read().muted;
+    if !muted {
+        inner.rtc_track.set_enabled(true);
+    }
+    muted
 }
 
 pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: proto::TrackInfo) {

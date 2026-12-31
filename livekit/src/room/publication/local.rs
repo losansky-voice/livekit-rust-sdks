@@ -36,6 +36,10 @@ use crate::{
 struct LocalInfo {
     publish_options: Mutex<TrackPublishOptions>,
     unpublished_for_republish: AtomicBool,
+    /// Serializes the mute states sent for this publication.
+    mute_lock: tokio::sync::Mutex<()>,
+    /// Whether a mute update is waiting that has not read the state yet.
+    mute_update_waits: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -82,6 +86,29 @@ impl LocalTrackPublication {
     #[doc(hidden)]
     pub fn was_unpublished_for_republish(&self) -> bool {
         self.local.unpublished_for_republish.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the server has to learn the mute state. Returns `false` if an update is already
+    /// waiting, which will read the newest state itself.
+    pub(crate) fn request_mute_update(&self) -> bool {
+        !self.local.mute_update_waits.swap(true, Ordering::AcqRel)
+    }
+
+    /// Sends the current mute state once earlier sends for this publication have completed.
+    ///
+    /// The server keeps the last state it receives, so reading it only now keeps updates from
+    /// overtaking each other. Nothing is sent once the track is no longer published: the server
+    /// does not know it anymore, and its replacement is announced with its own state.
+    pub(crate) async fn send_mute_state<F, Fut>(&self, send: F)
+    where
+        F: FnOnce(proto::MuteTrackRequest) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _guard = self.local.mute_lock.lock().await;
+        // Before reading, so that a change that comes later asks for another update.
+        self.local.mute_update_waits.swap(false, Ordering::AcqRel);
+        let Some(track) = self.track() else { return };
+        send(proto::MuteTrackRequest { sid: self.sid().into(), muted: track.is_muted() }).await;
     }
 
     pub(crate) fn proto_info(&self) -> proto::TrackInfo {
@@ -294,5 +321,95 @@ mod tests {
 
         track.set_transceiver(None);
         pc.close();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mute_tests {
+    use std::time::Duration;
+
+    use libwebrtc::{
+        audio_source::native::NativeAudioSource,
+        prelude::{AudioSourceOptions, RtcAudioSource},
+    };
+
+    use super::*;
+
+    fn publication() -> (LocalTrackPublication, LocalAudioTrack) {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let track = LocalAudioTrack::create_audio_track("audio", RtcAudioSource::Native(source));
+        let info = proto::TrackInfo { sid: "TR_audio".into(), ..Default::default() };
+        let publication = LocalTrackPublication::new(info, LocalTrack::Audio(track.clone()));
+        (publication, track)
+    }
+
+    /// What reaches the server if every send takes shorter than the one before.
+    async fn states_sent(changes: &[bool]) -> Vec<bool> {
+        let (publication, track) = publication();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for (index, muted) in changes.iter().enumerate() {
+            match muted {
+                true => track.mute(),
+                false => track.unmute(),
+            }
+            if publication.request_mute_update() {
+                let (publication, sent) = (publication.clone(), sent.clone());
+                let takes = Duration::from_millis(10 * (changes.len() - index) as u64);
+                tasks.push(tokio::spawn(async move {
+                    let send = |request: proto::MuteTrackRequest| async move {
+                        tokio::time::sleep(takes).await;
+                        assert_eq!(request.sid, "TR_audio");
+                        sent.lock().push(request.muted);
+                    };
+                    publication.send_mute_state(send).await;
+                }));
+            }
+            // Some changes meet a send, others a waiting update.
+            if index % 3 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let sent = sent.lock().clone();
+        sent
+    }
+
+    #[tokio::test]
+    async fn the_last_mute_state_is_sent_last() {
+        for muted in [true, false] {
+            let changes: Vec<_> = (0..9).map(|index| (index % 2 == 0) == muted).collect();
+            let sent = states_sent(&changes).await;
+            assert_eq!(sent.last(), Some(&muted), "{sent:?}");
+        }
+    }
+
+    /// While the connection is away, nothing is sent. The changes of that time must not all follow
+    /// at once: the server drops requests when too many arrive together.
+    #[tokio::test]
+    async fn changes_that_wait_are_sent_as_one() {
+        let changes: Vec<_> = (0..200).map(|index| index % 2 == 0).collect();
+        let (publication, track) = publication();
+        let away = publication.local.mute_lock.lock().await;
+        let mut updates = 0;
+        for muted in changes {
+            match muted {
+                true => track.mute(),
+                false => track.unmute(),
+            }
+            updates += usize::from(publication.request_mute_update());
+        }
+        drop(away);
+        assert_eq!(updates, 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_for_a_track_that_is_gone() {
+        let (publication, track) = publication();
+        track.mute();
+        publication.set_track(None);
+        publication.send_mute_state(|_| async { panic!("sent") }).await;
     }
 }
