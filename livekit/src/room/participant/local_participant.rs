@@ -238,6 +238,49 @@ struct LocalInfo {
     all_participants_allowed: Mutex<bool>,
     track_permissions: Mutex<Vec<ParticipantTrackPermission>>,
     session: RwLock<Option<Weak<RoomSession>>>,
+    withdrawn: Mutex<Withdrawn>,
+    #[cfg(feature = "__lk-e2e-test")]
+    withdraws_next_publish: std::sync::atomic::AtomicBool,
+}
+
+/// Tracks the server took away before their publication existed here. Kept only while something
+/// is being published.
+#[derive(Default)]
+struct Withdrawn {
+    publishing: usize,
+    sids: Vec<TrackSid>,
+}
+
+impl Withdrawn {
+    fn note(&mut self, sid: &TrackSid) {
+        if self.publishing > 0 {
+            self.sids.push(sid.clone());
+        }
+    }
+
+    fn contains(&self, sid: &TrackSid) -> bool {
+        self.sids.contains(sid)
+    }
+}
+
+/// Counts as a publish under way until it is dropped.
+struct Publishing<'a>(&'a Mutex<Withdrawn>);
+
+impl<'a> Publishing<'a> {
+    fn start(withdrawn: &'a Mutex<Withdrawn>) -> Self {
+        withdrawn.lock().publishing += 1;
+        Self(withdrawn)
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        let mut withdrawn = self.0.lock();
+        withdrawn.publishing -= 1;
+        if withdrawn.publishing == 0 {
+            withdrawn.sids.clear();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -296,6 +339,9 @@ impl LocalParticipant {
                 all_participants_allowed: Mutex::new(true),
                 track_permissions: Mutex::new(vec![]),
                 session: Default::default(),
+                withdrawn: Default::default(),
+                #[cfg(feature = "__lk-e2e-test")]
+                withdraws_next_publish: Default::default(),
             }),
         }
     }
@@ -560,7 +606,12 @@ impl LocalParticipant {
 
         let (req, encodings) =
             prepare_publish(&track, &options, self.local.encryption_type, video_send_encodings);
+        let _publishing = Publishing::start(&self.local.withdrawn);
         let track_info = self.inner.rtc_engine.add_track(req).await?;
+        #[cfg(feature = "__lk-e2e-test")]
+        if self.local.withdraws_next_publish.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.handle_server_unpublished(&track_info.sid.clone().try_into().unwrap());
+        }
 
         let transceiver =
             self.inner.rtc_engine.create_sender(track.clone(), options.clone(), encodings).await?;
@@ -568,7 +619,20 @@ impl LocalParticipant {
 
         self.inner.rtc_engine.publisher_negotiation_needed();
 
-        Ok(self.complete_publish(track, options, track_info))
+        let publication = self.complete_publish(track, options, track_info);
+        let sid = publication.sid();
+        // The publication is registered by now, so a removal is either noted here or finds it.
+        if self.local.withdrawn.lock().contains(&sid) {
+            self.handle_server_unpublished(&sid);
+        }
+        Ok(publication)
+    }
+
+    /// Test-only: the server takes the next track away between confirming it and the completion
+    /// of its publish.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn withdraw_next_publish(&self) {
+        self.local.withdraws_next_publish.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Finishes publishing `track` once its sender is attached and the server has confirmed it
@@ -764,7 +828,17 @@ impl LocalParticipant {
 
     /// Removes a track the server has taken away. Does nothing for one that is unpublished already.
     pub(crate) fn handle_server_unpublished(&self, sid: &TrackSid) {
-        let Some((publication, track)) = self.take_local_publication(sid) else { return };
+        let taken = {
+            // Held across both, so that a publish that completes meanwhile sees one of them.
+            let mut withdrawn = self.local.withdrawn.lock();
+            let taken = self.take_local_publication(sid);
+            if taken.is_none() {
+                withdrawn.note(sid);
+            }
+            taken
+        };
+        let Some((publication, track)) = taken else { return };
+        publication.mark_unpublished_by_server();
         log::warn!("the server unpublished the track {sid}");
         if let Err(error) = self.finish_unpublish(&publication, &track) {
             log::warn!("could not remove the sender of an unpublished track: {error}");

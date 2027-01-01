@@ -270,6 +270,32 @@ async fn a_track_the_server_takes_away_is_no_longer_published() -> Result<()> {
     let gone = gone.context("the room was closed")?;
     assert_eq!(gone.sid(), sid);
     assert!(!gone.was_unpublished_for_republish());
+    assert!(gone.was_unpublished_by_server());
     assert!(me.track_publications().is_empty());
+    Ok(())
+}
+
+/// The server may take a track away right after confirming it, before the publish is complete.
+#[test_log::test(tokio::test)]
+async fn a_track_taken_away_during_its_publish_is_no_longer_published() -> Result<()> {
+    let (room, mut events) = test_rooms(1).await?.pop().unwrap();
+    let room = Arc::new(room);
+    let me = room.local_participant();
+    me.withdraw_next_publish();
+    let params =
+        SineParameters { freq: 440.0, amplitude: 0.5, sample_rate: 48_000, num_channels: 1 };
+    let mut sine = SineTrack::new(room.clone(), params);
+    sine.publish().await?;
+    assert!(me.track_publications().is_empty());
+    let told = async {
+        while let Some(event) = events.recv().await {
+            if let RoomEvent::LocalTrackUnpublished { publication, .. } = event {
+                return Some(publication);
+            }
+        }
+        None
+    };
+    let gone = timeout(Duration::from_secs(5), told).await.context("nobody tells")?;
+    assert!(gone.context("the room was closed")?.was_unpublished_by_server());
     Ok(())
 }

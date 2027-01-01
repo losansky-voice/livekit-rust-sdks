@@ -36,6 +36,7 @@ use crate::{
 struct LocalInfo {
     publish_options: Mutex<TrackPublishOptions>,
     unpublished_for_republish: AtomicBool,
+    unpublished_by_server: AtomicBool,
     /// Serializes the mute states sent for this publication.
     mute_lock: tokio::sync::Mutex<()>,
     /// Whether a mute update is waiting that has not read the state yet.
@@ -86,6 +87,16 @@ impl LocalTrackPublication {
     #[doc(hidden)]
     pub fn was_unpublished_for_republish(&self) -> bool {
         self.local.unpublished_for_republish.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_unpublished_by_server(&self) {
+        self.local.unpublished_by_server.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether the server took this publication away.
+    #[doc(hidden)]
+    pub fn was_unpublished_by_server(&self) -> bool {
+        self.local.unpublished_by_server.load(Ordering::Relaxed)
     }
 
     /// Notes that the server has to learn the mute state. Returns `false` if an update is already
