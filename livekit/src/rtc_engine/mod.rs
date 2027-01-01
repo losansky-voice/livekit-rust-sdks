@@ -137,6 +137,9 @@ pub struct EngineOptions {
     pub single_peer_connection: bool,
     /// Negotiate `flexfec-03` for video, see [`crate::RoomOptions::flex_fec`].
     pub flex_fec: bool,
+    /// Test-only: see `Room::overfill_next_offers`. Shared by all sessions of an engine.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub overfull_offers: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Default for EngineOptions {
@@ -147,6 +150,8 @@ impl Default for EngineOptions {
             join_retries: Default::default(),
             single_peer_connection: Default::default(),
             flex_fec: true,
+            #[cfg(feature = "__lk-e2e-test")]
+            overfull_offers: Default::default(),
         }
     }
 }
@@ -315,6 +320,7 @@ struct EngineHandle {
     // replaced (see `SignalClient::closes_reported`), so they are ignored whenever they
     // arrive. Reset when a full reconnect installs a new session, whose numbering starts over.
     replaced_signal_closes: u64,
+    unanswered_offers: UnansweredOffers,
     engine_task: Option<(JoinHandle<()>, oneshot::Sender<()>)>,
 }
 
@@ -583,6 +589,12 @@ impl RtcEngine {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Test-only: see `Room::overfill_next_offers`.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn overfill_next_offers(&self, count: u32) {
+        self.inner.options.overfull_offers.store(count, std::sync::atomic::Ordering::Release);
+    }
+
     /// Test-only: drop incoming DISCONNECTED participant entries on the current
     /// session, simulating an SFU that fails to (re)deliver disconnect updates.
     #[cfg(feature = "__lk-e2e-test")]
@@ -680,6 +692,7 @@ impl EngineInner {
                             reported_reconnect_reason: proto::ReconnectReason::RrUnknown,
                             signal_reopened: false,
                             replaced_signal_closes: 0,
+                            unanswered_offers: UnansweredOffers::default(),
                             engine_task: None,
                         }),
                         options,
@@ -869,6 +882,19 @@ impl EngineInner {
         );
     }
 
+    /// Closes the engine without waiting for it, for callers within the engine task.
+    fn close_soon(self: &Arc<Self>, reason: DisconnectReason) {
+        // Disallow reconnection to avoid races
+        self.running_handle.write().can_reconnect = false;
+
+        // Spawning a new task because the close function wait for the engine_task to
+        // finish. (So it doesn't make sense to await it here)
+        let inner = self.clone();
+        tokio::spawn(async move {
+            inner.close(reason).await;
+        });
+    }
+
     async fn on_session_event(self: &Arc<Self>, event: SessionEvent) -> EngineResult<()> {
         #[cfg(feature = "__lk-e2e-test")]
         let Some(event) = self.hold_signal_close(event) else {
@@ -883,33 +909,41 @@ impl EngineInner {
                 action,
                 retry_now,
                 signal_close,
-            } => {
-                match action {
-                    proto::leave_request::Action::Resume
-                    | proto::leave_request::Action::Reconnect => {
-                        self.on_recoverable_close(
-                            source,
-                            reason,
-                            reconnect_reason,
-                            action,
-                            retry_now,
-                            signal_close,
-                        );
-                    }
-                    proto::leave_request::Action::Disconnect => {
-                        // Disallow reconnection to avoid races
-                        let mut running_handle = self.running_handle.write();
-                        running_handle.can_reconnect = false;
-
-                        // Spawning a new task because the close function wait for the engine_task to
-                        // finish. (So it doesn't make sense to await it here)
-                        tokio::spawn({
-                            let inner = self.clone();
-                            async move {
-                                inner.close(reason).await;
-                            }
-                        });
-                    }
+            } => match action {
+                proto::leave_request::Action::Resume | proto::leave_request::Action::Reconnect => {
+                    self.on_recoverable_close(
+                        source,
+                        reason,
+                        reconnect_reason,
+                        action,
+                        retry_now,
+                        signal_close,
+                    );
+                }
+                proto::leave_request::Action::Disconnect => {
+                    self.close_soon(reason);
+                }
+            },
+            // The reconnect under way sends an offer of its own, or replaces the session.
+            SessionEvent::OfferUnanswered if self.running_handle.read().reconnecting => {
+                self.running_handle.read().session.expect_answer();
+            }
+            SessionEvent::OfferUnanswered => {
+                let now = tokio::time::Instant::now();
+                let is_worth_another =
+                    self.running_handle.write().unanswered_offers.allows_another(now);
+                if is_worth_another {
+                    self.on_recoverable_close(
+                        "offer without an answer".into(),
+                        DisconnectReason::MediaFailure,
+                        proto::ReconnectReason::RrPublisherFailed,
+                        proto::leave_request::Action::Reconnect,
+                        false,
+                        None,
+                    );
+                } else {
+                    log::error!("the server answers no offer, closing the room");
+                    self.close_soon(DisconnectReason::MediaFailure);
                 }
             }
             SessionEvent::Data {
@@ -1566,6 +1600,30 @@ fn concurrent_failure_escalates(
     signal_reopened || reported_reconnect_reason != proto::ReconnectReason::RrSignalDisconnected
 }
 
+/// Offers in a row that the server has not answered, each of which cost a full reconnect.
+#[derive(Debug, Default)]
+struct UnansweredOffers {
+    count: u32,
+    last: Option<tokio::time::Instant>,
+}
+
+impl UnansweredOffers {
+    /// More would hardly help, and the application should learn that the room does not work.
+    const MAX_RECONNECTS: u32 = 3;
+    /// After so long without one, the reconnect before has helped.
+    const FORGOTTEN_AFTER: Duration = Duration::from_secs(60);
+
+    /// Notes another one. Returns whether a further full reconnect may follow.
+    fn allows_another(&mut self, now: tokio::time::Instant) -> bool {
+        if self.last.is_none_or(|last| now - last > Self::FORGOTTEN_AFTER) {
+            self.count = 0;
+        }
+        self.last = Some(now);
+        self.count += 1;
+        self.count <= Self::MAX_RECONNECTS
+    }
+}
+
 /// Whether a reported failure is the close of a signal link that a resume has already
 /// replaced. Such a close can arrive late, after the resume reopened the link or even after
 /// recovery finished, because it passes through two event queues.
@@ -1613,6 +1671,18 @@ fn auth_failure_reason(err: &EngineError) -> Option<DisconnectReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unanswered_offers_in_a_row_are_given_up() {
+        let mut offers = UnansweredOffers::default();
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!([0, 11, 22].into_iter().all(|second| offers.allows_another(at(second))));
+        assert!(!offers.allows_another(at(33)));
+        // After a while the reconnect has helped, and a new fault is one of its own.
+        let later = at(33) + UnansweredOffers::FORGOTTEN_AFTER + Duration::from_secs(1);
+        assert!(offers.allows_another(later));
+    }
 
     #[test]
     fn signal_close_before_reopen_does_not_escalate() {

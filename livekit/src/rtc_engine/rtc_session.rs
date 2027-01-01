@@ -100,6 +100,10 @@ const NEGOTIATED_DATA_TRACK_DC_ID: i32 = 102;
 pub const DATA_TRACK_DC_LABEL: &str = "_data_track";
 pub const RELIABLE_RECEIVED_STATE_TTL: Duration = Duration::from_secs(30);
 pub const PUBLISHER_NEGOTIATION_FREQUENCY: Duration = Duration::from_millis(150);
+/// A server that refuses an offer only logs it, so a missing answer is the only sign. Until one
+/// comes no further offer can be made, and nothing new is sent or received.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub const INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD: u64 = 2 * 1024 * 1024;
 
 /// Default data-channel max message size (bytes), used when the remote SDP
@@ -113,6 +117,15 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 64000;
 /// packets over queueing. Note that `bufferedAmount` only covers bytes
 /// before SCTP accepts them — queueing below that is bounded by OS/qdisc.
 pub const DATA_TRACK_BUFFERED_AMOUNT_LOW_THRESHOLD: u64 = 8 * 1024;
+
+/// Test-only: adds more candidates than the server accepts.
+#[cfg(feature = "__lk-e2e-test")]
+fn overfill(sdp: String) -> String {
+    let candidates = (0..300)
+        .map(|n| format!("a=candidate:1 1 udp 1 127.0.0.1 {} typ host\r\n", 20_000 + n))
+        .collect::<String>();
+    sdp + &candidates
+}
 
 #[derive(Debug)]
 enum NegotiationState {
@@ -266,6 +279,8 @@ pub enum SessionEvent {
     SubscribedQualityUpdate {
         update: proto::SubscribedQualityUpdate,
     },
+    /// The server has not answered an offer in time.
+    OfferUnanswered,
     /// A publisher answer was applied; dynacast layers must be re-applied.
     RefreshPublishingLayers,
     LocalDataTrackInput(dt::local::InputEvent),
@@ -493,6 +508,7 @@ struct SessionInner {
     close_rx: watch::Receiver<bool>,
     negotiation_debouncer: Mutex<Option<Debouncer>>,
     negotiation_queue: NegotiationQueue,
+    offers_sent: AtomicU64,
 
     pending_requests: Mutex<HashMap<u32, oneshot::Sender<proto::RequestResponse>>>,
 
@@ -753,6 +769,7 @@ impl RtcSession {
             close_rx: close_rx.clone(),
             negotiation_debouncer: Default::default(),
             negotiation_queue: NegotiationQueue::new(),
+            offers_sent: Default::default(),
             pending_requests: Default::default(),
             pending_get_data_blob_requests: Default::default(),
             pending_store_data_blob_requests: Default::default(),
@@ -1140,6 +1157,11 @@ impl RtcSession {
 
     pub fn subscriber(&self) -> Option<&PeerTransport> {
         self.inner.subscriber_pc.as_ref()
+    }
+
+    /// Reports [`SessionEvent::OfferUnanswered`] if the offer that is open now stays so.
+    pub fn expect_answer(&self) {
+        self.inner.expect_answer();
     }
 
     pub fn signal_client(&self) -> &Arc<SignalClient> {
@@ -1842,7 +1864,7 @@ impl SessionInner {
         Ok(())
     }
 
-    async fn on_rtc_event(&self, event: RtcEvent) -> EngineResult<()> {
+    async fn on_rtc_event(self: &Arc<Self>, event: RtcEvent) -> EngineResult<()> {
         match event {
             RtcEvent::IceCandidate { ice_candidate, target } => {
                 log::debug!("local ice_candidate {:?} {:?}", ice_candidate, target);
@@ -1920,14 +1942,25 @@ impl SessionInner {
             RtcEvent::Offer { offer, target: _ } => {
                 // Send the publisher offer to the server
                 log::debug!("sending publisher offer: {:?}", offer);
+                let sdp = offer.to_string();
+                #[cfg(feature = "__lk-e2e-test")]
+                let sdp = match self.options.overfull_offers.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |count| count.checked_sub(1),
+                ) {
+                    Ok(_) => overfill(sdp),
+                    Err(_) => sdp,
+                };
                 self.signal_client
                     .send(proto::signal_request::Message::Offer(proto::SessionDescription {
                         r#type: "offer".to_string(),
-                        sdp: offer.to_string(),
+                        sdp,
                         id: 0,
                         mid_to_track_id: Default::default(),
                     }))
                     .await;
+                self.expect_answer();
             }
             RtcEvent::Track { mut streams, track, transceiver, target: _ } => {
                 if !streams.is_empty() {
@@ -2374,6 +2407,25 @@ impl SessionInner {
         }
 
         Ok(transceiver)
+    }
+
+    /// Reports the offer that is open now if it stays without an answer.
+    fn expect_answer(self: &Arc<Self>) {
+        let offer = self.offers_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(ANSWER_TIMEOUT).await;
+            let Some(session) = session.upgrade() else { return };
+            // A later offer has replaced this one, and is watched itself.
+            let is_last = session.offers_sent.load(Ordering::Acquire) == offer;
+            let state = session.publisher_pc.peer_connection().signaling_state();
+            if is_last
+                && state == SignalingState::HaveLocalOffer
+                && !session.closed.load(Ordering::Acquire)
+            {
+                let _ = session.emitter.send(SessionEvent::OfferUnanswered);
+            }
+        });
     }
 
     /// Called when the SignalClient or one of the PeerConnection has lost the connection

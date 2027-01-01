@@ -751,6 +751,8 @@ impl Room {
                 join_retries: options.join_retries,
                 single_peer_connection: options.single_peer_connection,
                 flex_fec: options.flex_fec,
+                #[cfg(feature = "__lk-e2e-test")]
+                overfull_offers: Default::default(),
             },
             Some(e2ee_manager.clone()),
             &join_publish_tracks,
@@ -1111,6 +1113,13 @@ impl Room {
     #[cfg(feature = "__lk-e2e-test")]
     pub fn fail_next_resume_attempts(&self, count: u32) {
         self.inner.rtc_engine.fail_next_resume_attempts(count);
+    }
+
+    /// Test-only: the server refuses the next `count` offers, also those of a later session.
+    /// They carry more candidates than it accepts. The offer sent with a join is left out.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn overfill_next_offers(&self, count: u32) {
+        self.inner.rtc_engine.overfill_next_offers(count);
     }
 
     /// Test-only: arm a one-shot fault so the next resume simulates a concurrent

@@ -337,10 +337,17 @@ impl Debug for PeerConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, time::Duration};
+
     use log::trace;
     use tokio::sync::mpsc;
 
-    use crate::{peer_connection::*, peer_connection_factory::*};
+    use crate::{
+        peer_connection::*,
+        peer_connection_factory::*,
+        rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
+        MediaType,
+    };
 
     #[tokio::test]
     async fn create_pc() {
@@ -407,6 +414,60 @@ mod tests {
 
         alice.close();
         bob.close();
+    }
+
+    /// Every transport gathers for itself, and every transport that starts makes those of all
+    /// other connections in the process gather once more. So one has to be enough.
+    #[tokio::test]
+    async fn all_media_sections_share_one_transport_from_the_start() {
+        let factory = PeerConnectionFactory::default();
+        let (pc, mut gathered) = gathering(&factory).await;
+        let mut others = Vec::new();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            others.push(gathering(&factory).await);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut candidates = Vec::new();
+        while let Ok(candidate) = gathered.try_recv() {
+            candidates.push(candidate);
+        }
+        let addresses: HashSet<_> = candidates
+            .iter()
+            .map(|it| it.candidate().split(' ').nth(4).unwrap().to_owned())
+            .collect();
+        println!("{} candidates from {} addresses", candidates.len(), addresses.len());
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|it| it.sdp_mline_index() == 0), "{candidates:?}");
+    }
+
+    /// A connection with an offer of seven media sections that nobody answers, and what it
+    /// gathers.
+    async fn gathering(
+        factory: &PeerConnectionFactory,
+    ) -> (PeerConnection, mpsc::UnboundedReceiver<IceCandidate>) {
+        let config = RtcConfiguration {
+            continual_gathering_policy: ContinualGatheringPolicy::GatherContinually,
+            include_loopback: true,
+            ..Default::default()
+        };
+        let pc = factory.create_peer_connection(config).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        pc.on_ice_candidate(Some(Box::new(move |candidate| {
+            let _ = tx.send(candidate);
+        })));
+        pc.create_data_channel("test_dc", DataChannelInit::default()).unwrap();
+        for media_type in [MediaType::Audio, MediaType::Video].into_iter().cycle().take(6) {
+            let init = RtpTransceiverInit {
+                direction: RtpTransceiverDirection::RecvOnly,
+                stream_ids: Vec::new(),
+                send_encodings: Vec::new(),
+            };
+            pc.add_transceiver_for_media(media_type, init).unwrap();
+        }
+        let offer = pc.create_offer(OfferOptions::default()).await.unwrap();
+        pc.set_local_description(offer).await.unwrap();
+        (pc, rx)
     }
 
     /// Addresses of the host candidates that a connection gathers for itself.

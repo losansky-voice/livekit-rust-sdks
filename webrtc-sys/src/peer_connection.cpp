@@ -57,6 +57,12 @@ webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
 
   rtc_config.enable_sctp_snap = config.enable_sctp_snap;
 
+  // One transport for all media sections, from the first offer on. Otherwise
+  // each section gathers candidates of its own until the answer arrives, and
+  // the server refuses a description with more than 256 of them.
+  rtc_config.bundle_policy =
+      webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
+
   return rtc_config;
 }
 
