@@ -23,6 +23,9 @@ use tokio::time::Instant;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// A pong may be so late before the line counts as silent.
 const PONG_DELAY: Duration = Duration::from_secs(2);
+/// One pause adds no more than this, so that it takes at least three messages without an answer. Fewer
+/// could come from a line that stalls again and again.
+const MOST_PER_PAUSE: Duration = Duration::from_secs(4);
 
 /// Counts the time in which the server is heard while an offer is open. While nothing at all comes
 /// from it, the connection stalls, and the answer may be on its way. The voice often goes on then, so
@@ -63,7 +66,7 @@ impl AnswerWatch {
         let pause = now - offer.last_heard;
         offer.last_heard = now;
         if pause <= self.longest_pause {
-            offer.heard += pause;
+            offer.heard += pause.min(MOST_PER_PAUSE);
         }
         let is_overdue = offer.heard >= ANSWER_TIMEOUT;
         if is_overdue {
@@ -101,6 +104,13 @@ mod tests {
         assert_eq!(given_up_at(&[4, 16, 19, 22]), Some(22));
     }
 
+    /// The answer may be right behind the message that ends the second one.
+    #[test]
+    fn two_stalls_in_a_row_are_not_enough() {
+        assert_eq!(given_up_at(&[6, 12]), None);
+        assert_eq!(given_up_at(&[6, 12, 18]), Some(18));
+    }
+
     #[test]
     fn an_answer_or_a_later_offer_ends_the_watch() {
         let start = Instant::now();
@@ -113,7 +123,8 @@ mod tests {
         assert!(!watch.server_heard(at(18)));
         watch.offer_sent(at(18));
         assert!(!watch.server_heard(at(24)));
-        assert!(watch.server_heard(at(30)));
-        assert!(!watch.server_heard(at(36)), "reported twice");
+        assert!(!watch.server_heard(at(30)));
+        assert!(watch.server_heard(at(36)));
+        assert!(!watch.server_heard(at(42)), "reported twice");
     }
 }
