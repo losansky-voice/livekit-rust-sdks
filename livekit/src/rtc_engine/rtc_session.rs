@@ -54,6 +54,7 @@ use crate::{
         DisconnectReason,
     },
     rtc_engine::{
+        answer_watch::AnswerWatch,
         lk_runtime::LkRuntime,
         peer_transport::PeerTransport,
         rtc_events::{RtcEvent, RtcEvents},
@@ -100,9 +101,6 @@ const NEGOTIATED_DATA_TRACK_DC_ID: i32 = 102;
 pub const DATA_TRACK_DC_LABEL: &str = "_data_track";
 pub const RELIABLE_RECEIVED_STATE_TTL: Duration = Duration::from_secs(30);
 pub const PUBLISHER_NEGOTIATION_FREQUENCY: Duration = Duration::from_millis(150);
-/// A server that refuses an offer only logs it, so a missing answer is the only sign. Until one
-/// comes no further offer can be made, and nothing new is sent or received.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD: u64 = 2 * 1024 * 1024;
 
@@ -508,7 +506,7 @@ struct SessionInner {
     close_rx: watch::Receiver<bool>,
     negotiation_debouncer: Mutex<Option<Debouncer>>,
     negotiation_queue: NegotiationQueue,
-    offers_sent: AtomicU64,
+    answer_watch: Mutex<AnswerWatch>,
 
     pending_requests: Mutex<HashMap<u32, oneshot::Sender<proto::RequestResponse>>>,
 
@@ -730,6 +728,7 @@ impl RtcSession {
         };
         let (dt_sender, dt_packet_tx) = DataChannelSender::new(dt_sender_options);
 
+        let ping_interval = Duration::from_secs(join_response.ping_interval.max(0) as u64);
         let inner = Arc::new(SessionInner {
             has_published: Default::default(),
             fast_publish: AtomicBool::new(join_response.fast_publish),
@@ -769,7 +768,7 @@ impl RtcSession {
             close_rx: close_rx.clone(),
             negotiation_debouncer: Default::default(),
             negotiation_queue: NegotiationQueue::new(),
-            offers_sent: Default::default(),
+            answer_watch: Mutex::new(AnswerWatch::new(ping_interval)),
             pending_requests: Default::default(),
             pending_get_data_blob_requests: Default::default(),
             pending_store_data_blob_requests: Default::default(),
@@ -1389,6 +1388,7 @@ impl SessionInner {
                             }
 
                             task.await.expect("signal event handler panicked");
+                            self.check_answer();
                         }
                         SignalEvent::Close(reason) => {
                             closes_received += 1;
@@ -1633,7 +1633,14 @@ impl SessionInner {
 
                 let answer =
                     SessionDescription::parse(&answer.sdp, answer.r#type.parse().unwrap()).unwrap(); // Unwrap is ok, the server shouldn't give us an invalid sdp
-                self.publisher_pc.set_remote_description(answer).await?;
+
+                // Before it is applied, because that may already bring about the next offer.
+                self.answer_watch.lock().answered();
+                if let Err(err) = self.publisher_pc.set_remote_description(answer).await {
+                    // The offer is still open.
+                    self.expect_answer();
+                    return Err(err);
+                }
                 let _ = self.emitter.send(SessionEvent::RefreshPublishingLayers);
 
                 if self.single_pc_mode {
@@ -1942,6 +1949,8 @@ impl SessionInner {
             RtcEvent::Offer { offer, target: _ } => {
                 // Send the publisher offer to the server
                 log::debug!("sending publisher offer: {:?}", offer);
+                // Before it is sent, so that the answer cannot be faster.
+                self.expect_answer();
                 let sdp = offer.to_string();
                 #[cfg(feature = "__lk-e2e-test")]
                 let sdp = match self.options.overfull_offers.fetch_update(
@@ -1960,7 +1969,6 @@ impl SessionInner {
                         mid_to_track_id: Default::default(),
                     }))
                     .await;
-                self.expect_answer();
             }
             RtcEvent::Track { mut streams, track, transceiver, target: _ } => {
                 if !streams.is_empty() {
@@ -2410,22 +2418,19 @@ impl SessionInner {
     }
 
     /// Reports the offer that is open now if it stays without an answer.
-    fn expect_answer(self: &Arc<Self>) {
-        let offer = self.offers_sent.fetch_add(1, Ordering::AcqRel) + 1;
-        let session = Arc::downgrade(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(ANSWER_TIMEOUT).await;
-            let Some(session) = session.upgrade() else { return };
-            // A later offer has replaced this one, and is watched itself.
-            let is_last = session.offers_sent.load(Ordering::Acquire) == offer;
-            let state = session.publisher_pc.peer_connection().signaling_state();
-            if is_last
-                && state == SignalingState::HaveLocalOffer
-                && !session.closed.load(Ordering::Acquire)
-            {
-                let _ = session.emitter.send(SessionEvent::OfferUnanswered);
-            }
-        });
+    fn expect_answer(&self) {
+        self.answer_watch.lock().offer_sent(tokio::time::Instant::now());
+    }
+
+    /// Called after each message of the server, which may have been the answer.
+    fn check_answer(&self) {
+        if !self.answer_watch.lock().server_heard(tokio::time::Instant::now()) {
+            return;
+        }
+        let state = self.publisher_pc.peer_connection().signaling_state();
+        if state == SignalingState::HaveLocalOffer && !self.closed.load(Ordering::Acquire) {
+            let _ = self.emitter.send(SessionEvent::OfferUnanswered);
+        }
     }
 
     /// Called when the SignalClient or one of the PeerConnection has lost the connection

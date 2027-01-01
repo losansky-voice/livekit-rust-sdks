@@ -45,6 +45,7 @@ use crate::{
 };
 use crate::{ChatMessage, E2eeManager, TranscriptionSegment};
 
+mod answer_watch;
 mod dc_sender;
 pub mod lk_runtime;
 mod peer_transport;
