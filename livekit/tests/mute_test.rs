@@ -16,19 +16,23 @@
 
 #![cfg(feature = "__lk-e2e-test")]
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use livekit::{prelude::*, SimulateScenario};
+use livekit_api::services::room::{RoomClient, UpdateParticipantOptions};
+use livekit_token::{AccessToken, VideoGrants};
 use tokio::{
-    sync::mpsc::UnboundedReceiver,
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+    sync::{mpsc::UnboundedReceiver, watch},
     time::{sleep, timeout},
 };
 
 mod common;
 use common::{
     audio::{SineParameters, SineTrack},
-    test_rooms,
+    test_rooms, TestEnvironment,
 };
 
 /// Long enough for every request of a burst to reach the other participant.
@@ -45,8 +49,14 @@ struct Call {
 impl Call {
     async fn start() -> Result<Self> {
         let mut rooms = test_rooms(2).await?;
-        let (viewer, _viewer_events) = rooms.pop().unwrap();
-        let (sender, events) = rooms.pop().unwrap();
+        let viewer = rooms.pop().unwrap();
+        Self::between(rooms.pop().unwrap(), viewer).await
+    }
+
+    async fn between(
+        (sender, events): (Room, UnboundedReceiver<RoomEvent>),
+        (viewer, _viewer_events): (Room, UnboundedReceiver<RoomEvent>),
+    ) -> Result<Self> {
         let sender = Arc::new(sender);
         let params =
             SineParameters { freq: 440.0, amplitude: 0.5, sample_rate: 48_000, num_channels: 1 };
@@ -149,5 +159,117 @@ async fn mute_changes_survive_reconnects() -> Result<()> {
         }
     }
     ensure!(wrong.is_empty(), "{} of 12 went wrong: {wrong:#?}", wrong.len());
+    Ok(())
+}
+
+/// What a [`start_proxy`] does with what the client sends.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Open,
+    /// The client still believes in the connection, but nothing it writes arrives.
+    Swallows,
+}
+
+/// A TCP proxy in front of the signalling server. Each new value applies to the connections that
+/// are open; [`Line::Open`] after [`Line::Swallows`] cuts them, and new ones work again.
+async fn start_proxy(target: String) -> Result<(SocketAddr, watch::Sender<Line>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (line, told) = watch::channel(Line::Open);
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let (target, mut told) = (target.clone(), told.clone());
+            tokio::spawn(async move {
+                let outbound = TcpStream::connect(&target).await?;
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_server, mut to_server) = outbound.into_split();
+                tokio::select! {
+                    _ = tokio::io::copy(&mut from_server, &mut to_client) => return std::io::Result::Ok(()),
+                    _ = tokio::io::copy(&mut from_client, &mut to_server) => return Ok(()),
+                    _ = told.wait_for(|line| *line == Line::Swallows) => {}
+                }
+                let mut lost = [0; 4096];
+                loop {
+                    tokio::select! {
+                        read = from_client.read(&mut lost) => if read? == 0 { return Ok(()) },
+                        _ = told.wait_for(|line| *line == Line::Open) => return Ok(()),
+                    }
+                }
+            });
+        }
+    });
+    Ok((address, line))
+}
+
+/// A connection that is dead already still takes a request, and only the resume shows that it
+/// never arrived.
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn a_mute_change_lost_with_the_connection_is_told_again() -> Result<()> {
+    let env = TestEnvironment::from_env_or_defaults();
+    let target = env.server_url.split("://").nth(1).context("an address")?.to_owned();
+    let (address, line) = start_proxy(target).await?;
+    let room = format!("test_room_{}", libwebrtc::native::create_random_uuid());
+    let token = |identity: &str| {
+        let grants = VideoGrants { room_join: true, room: room.clone(), ..Default::default() };
+        let token = AccessToken::with_api_key(&env.api_key, &env.api_secret);
+        token.with_grants(grants).with_identity(identity).to_jwt()
+    };
+    let through = format!("ws://{address}");
+    let sender = Room::connect(&through, &token("sender")?, RoomOptions::default()).await?;
+    let viewer = Room::connect(&env.server_url, &token("viewer")?, RoomOptions::default()).await?;
+    let mut call = Call::between(sender, viewer).await?;
+    for muted in [true, false, true] {
+        while call.events.try_recv().is_ok() {}
+        line.send_replace(Line::Swallows);
+        call.toggle(1, muted).await;
+        sleep(SETTLED).await;
+        ensure!(call.shown_muted() == Some(!muted), "the change was not lost");
+        line.send_replace(Line::Open);
+        let back = async {
+            while let Some(event) = call.events.recv().await {
+                ensure!(!matches!(event, RoomEvent::LocalTrackRepublished { .. }), "no resume");
+                if matches!(event, RoomEvent::Reconnected) {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("the room was closed")
+        };
+        timeout(Duration::from_secs(30), back).await??;
+        sleep(SETTLED * 2).await;
+        call.check(muted, "after the resume")?;
+    }
+    Ok(())
+}
+
+/// The server does so when the permission to publish is lost.
+#[test_log::test(tokio::test)]
+async fn a_track_the_server_takes_away_is_no_longer_published() -> Result<()> {
+    let mut call = Call::start().await?;
+    let env = TestEnvironment::from_env_or_defaults();
+    let url = env.server_url.replacen("ws", "http", 1);
+    let client = RoomClient::with_api_key(&url, &env.api_key, &env.api_secret);
+    let me = call.sender.local_participant();
+    let sid = call.publication().sid();
+    while call.events.try_recv().is_ok() {}
+    let permission = livekit_protocol::ParticipantPermission {
+        can_subscribe: true,
+        can_publish: false,
+        ..Default::default()
+    };
+    let options = UpdateParticipantOptions { permission: Some(permission), ..Default::default() };
+    client.update_participant(&call.sender.name(), me.identity().as_str(), options).await?;
+    let told = async {
+        while let Some(event) = call.events.recv().await {
+            if let RoomEvent::LocalTrackUnpublished { publication, .. } = event {
+                return Some(publication);
+            }
+        }
+        None
+    };
+    let gone = timeout(Duration::from_secs(5), told).await.context("nobody tells")?;
+    let gone = gone.context("the room was closed")?;
+    assert_eq!(gone.sid(), sid);
+    assert!(!gone.was_unpublished_for_republish());
+    assert!(me.track_publications().is_empty());
     Ok(())
 }

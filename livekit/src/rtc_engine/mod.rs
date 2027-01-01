@@ -261,6 +261,10 @@ pub enum EngineEvent {
         url: String,
         token: String,
     },
+    /// The server took a local track away, for example with the permission to publish it.
+    LocalTrackUnpublished {
+        track_sid: String,
+    },
     TrackMuted {
         sid: String,
         muted: bool,
@@ -1017,6 +1021,9 @@ impl EngineInner {
             }
             SessionEvent::RefreshToken { url, token } => {
                 let _ = self.engine_tx.send(EngineEvent::RefreshToken { url, token });
+            }
+            SessionEvent::LocalTrackUnpublished { track_sid } => {
+                let _ = self.engine_tx.send(EngineEvent::LocalTrackUnpublished { track_sid });
             }
             SessionEvent::TrackMuted { sid, muted } => {
                 let _ = self.engine_tx.send(EngineEvent::TrackMuted { sid, muted });

@@ -126,6 +126,9 @@ pub enum RoomEvent {
         track: LocalTrack,
         participant: LocalParticipant,
     },
+    /// A local track is no longer published: after [`LocalParticipant::unpublish_track`], because
+    /// the server took it away, or for a moment during a full reconnect, which then publishes it
+    /// again. If that fails, no [`Self::LocalTrackRepublished`] comes before [`Self::Reconnected`].
     LocalTrackUnpublished {
         publication: LocalTrackPublication,
         participant: LocalParticipant,
@@ -576,6 +579,7 @@ pub(crate) struct RoomSession {
 /// A server event about a local track publication.
 enum PublicationEvent {
     Subscribed { track_sid: String },
+    Unpublished { track_sid: String },
     Muted { sid: String, muted: bool },
     QualityUpdate { update: proto::SubscribedQualityUpdate },
 }
@@ -1431,6 +1435,9 @@ impl RoomSession {
             EngineEvent::RefreshToken { url, token } => {
                 self.handle_refresh_token(url, token);
             }
+            EngineEvent::LocalTrackUnpublished { track_sid } => {
+                self.handle_publication_event(PublicationEvent::Unpublished { track_sid })
+            }
             EngineEvent::TrackMuted { sid, muted } => {
                 self.handle_publication_event(PublicationEvent::Muted { sid, muted });
             }
@@ -1810,6 +1817,11 @@ impl RoomSession {
     fn dispatch_publication_event(&self, event: PublicationEvent) {
         match event {
             PublicationEvent::Subscribed { track_sid } => self.handle_track_subscribed(track_sid),
+            PublicationEvent::Unpublished { track_sid } => {
+                if let Ok(sid) = track_sid.try_into() {
+                    self.local_participant.handle_server_unpublished(&sid);
+                }
+            }
             PublicationEvent::Muted { sid, muted } => {
                 self.handle_server_initiated_mute_track(sid, muted)
             }
@@ -2048,6 +2060,10 @@ impl RoomSession {
         }
 
         let _ = tx.send(());
+
+        // A mute request written to a link that was already dead is lost without an error, so
+        // nothing would ever correct what the server believes.
+        self.local_participant.tell_mute_states();
 
         let local_participant = self.local_participant.clone();
         tokio::spawn(async move {

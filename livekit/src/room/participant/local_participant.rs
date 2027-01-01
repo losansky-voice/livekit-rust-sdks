@@ -762,6 +762,24 @@ impl LocalParticipant {
         Ok(publication)
     }
 
+    /// Removes a track the server has taken away. Does nothing for one that is unpublished already.
+    pub(crate) fn handle_server_unpublished(&self, sid: &TrackSid) {
+        let Some((publication, track)) = self.take_local_publication(sid) else { return };
+        log::warn!("the server unpublished the track {sid}");
+        if let Err(error) = self.finish_unpublish(&publication, &track) {
+            log::warn!("could not remove the sender of an unpublished track: {error}");
+        }
+    }
+
+    /// Tells the server the mute state of every published track.
+    pub(crate) fn tell_mute_states(&self) {
+        for publication in self.internal_track_publications().into_values() {
+            if let TrackPublication::Local(publication) = publication {
+                tell_mute_state(&publication, &self.inner.rtc_engine);
+            }
+        }
+    }
+
     pub(crate) fn take_track_for_republish(
         &self,
         sid: &TrackSid,

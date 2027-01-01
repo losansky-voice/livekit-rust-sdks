@@ -255,6 +255,10 @@ pub enum SessionEvent {
         url: String,
         token: String,
     },
+    /// The server took a local track away, for example with the permission to publish it.
+    LocalTrackUnpublished {
+        track_sid: String,
+    },
     TrackMuted {
         sid: String,
         muted: bool,
@@ -1774,6 +1778,11 @@ impl SessionInner {
             proto::signal_response::Message::Mute(req) => {
                 let _ =
                     self.emitter.send(SessionEvent::TrackMuted { sid: req.sid, muted: req.muted });
+            }
+            proto::signal_response::Message::TrackUnpublished(unpublished) => {
+                let _ = self
+                    .emitter
+                    .send(SessionEvent::LocalTrackUnpublished { track_sid: unpublished.track_sid });
             }
             proto::signal_response::Message::MediaSectionsRequirement(req) => {
                 if self.single_pc_mode {
